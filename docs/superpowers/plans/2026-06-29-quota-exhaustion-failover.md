@@ -252,6 +252,7 @@ Expected: no whitespace errors. Do not stage the already-modified `local_proxy.j
 **Files:**
 - Deploy: `local_proxy.js`
 - Deploy: `quota_failover.js`
+- Modify: `docker-compose.yml`
 
 - [ ] **Step 1: Upload both runtime files**
 
@@ -259,11 +260,13 @@ Run: `scp -i C:/Users/Sakura/.ssh/id_ed25519 local_proxy.js quota_failover.js ro
 
 Expected: both uploads exit 0.
 
-- [ ] **Step 2: Make the helper visible in the running container and restart only the proxy**
+- [ ] **Step 2: Persistently mount the helper and recreate only the proxy**
 
-Run: `ssh -i C:/Users/Sakura/.ssh/id_ed25519 root@59.110.165.151 "docker cp /root/codebuddy2api/quota_failover.js codebuddy2api-local_proxy-1:/app/quota_failover.js && cd /root/codebuddy2api && docker compose restart local_proxy"`
+Add `./quota_failover.js:/app/quota_failover.js` beside the existing `local_proxy.js` bind mount in the cloud `docker-compose.yml`.
 
-Expected: `codebuddy2api-local_proxy-1` restarts successfully. The source file remains on the host for future image rebuilds.
+Run: `ssh -i C:/Users/Sakura/.ssh/id_ed25519 root@59.110.165.151 "cd /root/codebuddy2api && docker compose config -q && docker compose up -d --no-deps local_proxy"`
+
+Expected: `codebuddy2api-local_proxy-1` is recreated successfully and both runtime files remain bind-mounted across future recreations.
 
 - [ ] **Step 3: Verify process health and module loading**
 
@@ -278,4 +281,3 @@ Issue one controlled `glm-5.2` request through the Suciko token. Inspect logs fo
 - [ ] **Step 5: Verify no ten-minute bad lease remains**
 
 Run a second controlled request immediately. It must use the replacement lease and must not route to the quarantined key. If no account is available, it may return the final 429 only after each eligible key has been attempted once.
-
