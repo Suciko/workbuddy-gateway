@@ -1,12 +1,53 @@
+version: '3.9'
+
 services:
-  codebuddy2api:
+  local_proxy:
     build: .
-    image: sliverkiss/codebuddy2api:latest
+    image: sliverkiss/localproxy:latest
     restart: unless-stopped
-    ports:
-      - "8001:8001"
+    network_mode: "host"
     volumes:
-      - ./config:/app/config
       - ./.codebuddy_creds:/app/.codebuddy_creds
+      - ./accounts:/app/accounts
+      - ./one-api.db:/app/one-api.db
+      - ./db.sqlite:/app/db.sqlite
+      - ./logs:/app/logs
+      - ./dashboard.html:/app/dashboard.html
+      - ./local_proxy.js:/app/local_proxy.js
+      - ./quota_failover.js:/app/quota_failover.js
+      - ./get_credits.py:/app/get_credits.py
+      - ./get_stats.py:/app/get_stats.py
+      - ./upsert_channel.py:/app/upsert_channel.py
     env_file:
       - .env
+
+  new-api:
+    image: docker.m.daocloud.io/calciumion/new-api:latest
+    restart: unless-stopped
+    network_mode: "host"
+    volumes:
+      - ./one-api.db:/data/one-api.db
+    environment:
+      - SQLITE_PATH=/data/one-api.db
+      - PORT=3000
+      - TZ=Asia/Shanghai
+
+  webapi:
+    build: .
+    image: sliverkiss/localproxy:latest
+    restart: unless-stopped
+    network_mode: "host"
+    volumes:
+      - ./.codebuddy_creds:/app/.codebuddy_creds
+      - ./accounts:/app/accounts
+      - ./one-api.db:/app/one-api.db
+      - ./db.sqlite:/app/db.sqlite
+      - ./logs:/app/logs
+      - ./web.py:/app/web.py
+      - ./dashboard.html:/app/dashboard.html
+      - ./get_credits.py:/app/get_credits.py
+      - ./upsert_channel.py:/app/upsert_channel.py
+    env_file:
+      - .env
+    command: ["hypercorn", "web:app", "--bind", "0.0.0.0:8001"]
+

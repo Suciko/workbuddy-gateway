@@ -6,7 +6,9 @@ const DEFAULT_QUARANTINE_MS = 5 * 60 * 1000;
 const DEFAULT_LEASE_MS = 10 * 60 * 1000;
 
 function isQuotaExhaustionResponse(statusCode, errorText) {
-  if (Number(statusCode) !== 429) return false;
+  const codeNum = Number(statusCode);
+  // 429 (rate limits), 401 (unauthorized), 403 (forbidden) are all failures requiring failover
+  if (codeNum === 429 || codeNum === 401 || codeNum === 403) return true;
 
   const text = String(errorText || '');
   try {
@@ -44,6 +46,7 @@ function resolveQuotaExhaustion({
   now = Date.now(),
   quarantineMs = DEFAULT_QUARANTINE_MS,
   leaseMs = DEFAULT_LEASE_MS,
+  isLocalUser = false,
 }) {
   if (!isQuotaExhaustionResponse(statusCode, errorText)) {
     return { retry: false };
@@ -57,6 +60,12 @@ function resolveQuotaExhaustion({
   const candidates = [...channels]
     .filter((channel) => Number(channel.priority) > 0)
     .filter((channel) => channel.key && !attemptedKeys.has(channel.key))
+    .filter((channel) => {
+      if (isLocalUser && channel.key.startsWith('buddy_sk_')) {
+        return false;
+      }
+      return true;
+    })
     .filter((channel) => {
       const exhaustedUntil = exhaustedKeys.get(channel.key) || 0;
       if (exhaustedUntil <= now) exhaustedKeys.delete(channel.key);

@@ -3,6 +3,7 @@ const https = require('https');
 const dns = require('dns');
 const fs = require('fs');
 const path = require('path');
+const { resolveQuotaExhaustion } = require('./quota_failover');
 
 // 优先使用 IPv4 进行 DNS 解析，防止 Windows 环境下因 IPv6 配置缺陷导致请求 copilot.tencent.com 发生连接超时
 dns.setDefaultResultOrder('ipv4first');
@@ -24,6 +25,47 @@ let currentCheckinProcess = null;
 
 // 用于在内存中跟踪每个渠道会话的历史上下文，以模拟 Prompt Caching (提示词缓存) 命中数据
 const sessionCacheTracker = new Map();
+
+// 代理全局持久化设置 (本机默认禁用闲鱼通道)
+let proxySettings = { localBypassXianyu: true };
+const settingsPath = path.join(__dirname, 'logs', 'proxy_settings.json');
+try {
+  const logDir = path.join(__dirname, 'logs');
+  if (!fs.existsSync(logDir)) fs.mkdirSync(logDir);
+  if (fs.existsSync(settingsPath)) {
+    proxySettings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    console.log('[Proxy Settings] Loaded settings from disk:', proxySettings);
+  }
+} catch (e) {
+  console.error('[Proxy Settings] Failed to load settings:', e.message);
+}
+
+// ============================================
+// 租约锁 (Lease Lock) 动态密钥路由分流机制
+// ============================================
+const leaseLocks = new Map(); // ip -> { key, expiresAt }
+const exhaustedKeys = new Map(); // key -> quarantine expiry timestamp
+let cachedChannels = [];
+
+function loadChannelsFromDb() {
+  try {
+    const { execSync } = require('child_process');
+    const script = "import sqlite3, json; conn=sqlite3.connect('one-api.db'); c=conn.cursor(); c.execute('SELECT id, name, type, key, priority FROM channels WHERE status=1'); print(json.dumps([{'id':r[0],'name':r[1],'type':r[2],'key':r[3],'priority':r[4]} for r in c.fetchall()]))";
+    const pythonCmd = process.platform === 'win32' ? 'python' : 'python3';
+    const res = execSync(`${pythonCmd} -c "${script}"`, { cwd: __dirname }).toString('utf8');
+    cachedChannels = JSON.parse(res);
+  } catch (e) {
+    console.error('Failed to load channels from SQLite:', e.message);
+  }
+}
+
+// 首次加载并在后台每 60 秒刷新一次
+try {
+  loadChannelsFromDb();
+  setInterval(loadChannelsFromDb, 60 * 1000);
+} catch (e) {
+  console.error('Failed to initialize channel cache:', e);
+}
 
 // ============================================
 // 请求统计跟踪器（内存中，重启后重置）
@@ -119,8 +161,58 @@ function stabilizeGitStatus(clientReq) {
   }
 }
 
+function injectOpenAICacheControl(clientReq, targetModel) {
+  const supportsCaching = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1'].includes(targetModel);
+  if (!supportsCaching) return;
+
+  if (Array.isArray(clientReq.messages) && clientReq.messages.length > 0) {
+    // 1. Inject cache_control into system message
+    const systemMsg = clientReq.messages.find(m => m.role === 'system');
+    if (systemMsg) {
+      if (typeof systemMsg.content === 'string') {
+        systemMsg.content = [{ type: 'text', text: systemMsg.content, cache_control: { type: 'ephemeral' } }];
+      } else if (Array.isArray(systemMsg.content)) {
+        const lastTextBlock = systemMsg.content.slice().reverse().find(c => c.type === 'text');
+        if (lastTextBlock) {
+          lastTextBlock.cache_control = { type: 'ephemeral' };
+        }
+      }
+      console.log('[Proxy] Injected cache_control into OpenAI system message content block.');
+    }
+
+    // 2. Inject cache_control into history message (last assistant/user turn before the last query)
+    if (clientReq.messages.length >= 4) {
+      const idx = clientReq.messages.length - 2;
+      const historyMsg = clientReq.messages[idx];
+      if (historyMsg && (historyMsg.role === 'assistant' || historyMsg.role === 'user')) {
+        if (typeof historyMsg.content === 'string') {
+          historyMsg.content = [{ type: 'text', text: historyMsg.content, cache_control: { type: 'ephemeral' } }];
+        } else if (Array.isArray(historyMsg.content)) {
+          const lastTextBlock = historyMsg.content.slice().reverse().find(c => c.type === 'text');
+          if (lastTextBlock) {
+            lastTextBlock.cache_control = { type: 'ephemeral' };
+          }
+        }
+        console.log(`[Proxy] Injected cache_control into OpenAI message content block at index ${idx} (role: ${historyMsg.role}).`);
+      }
+    }
+  }
+}
+
 // 模型映射表：将各种客户端请求的模型名称自动转换为 CodeBuddy 对应的模型
 const MODEL_MAPPING = {
+  // --- x- 前缀兼容映射 ---
+  'x-auto': 'deepseek-v4-pro',
+  'x-dsv4f': 'deepseek-v4-flash',
+  'x-dsv4p': 'deepseek-v4-pro',
+  'x-glm5.2': 'glm-5.2',
+  'x-glm5.1': 'glm-5.1',
+  'x-glm5v': 'glm-5v-turbo',
+  'x-kimi2.6': 'kimi-k2.6',
+  'x-kimi2.7code': 'kimi-k2.7-code',
+  'x-hy3': 'hy3-preview',
+  'x-mxm3': 'minimax-m3',
+
   // --- Hunyuan 系列 ---
   'hy3-preview': 'hy3-preview',
   'hunyuan-3-preview': 'hy3-preview',
@@ -128,6 +220,9 @@ const MODEL_MAPPING = {
   // --- 智谱 GLM 系列 ---
   'glm-5.2': 'glm-5.2',
   'glm5.2': 'glm-5.2',
+  'glm-5.2[1M]': 'glm-5.2',
+  'glm-5.2-1m': 'glm-5.2',
+  'glm-5.2(1m)': 'glm-5.2',
   'glm-5.1': 'glm-5.1',
   'glm5.1': 'glm-5.1',
   'glm-5v-turbo': 'glm-5v-turbo',
@@ -197,6 +292,156 @@ function applyKeywordReplacement(text) {
   return sanitizeMessageText(text);
 }
 
+function transformAndMergeMessages(messages) {
+  if (!Array.isArray(messages)) return messages;
+  
+  // Step 1: Identify all tool_call_ids defined in assistant messages
+  const validToolCallIds = new Set();
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg && typeof msg === 'object' && msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
+      for (const tc of msg.tool_calls) {
+        if (tc && tc.id) {
+          validToolCallIds.add(tc.id);
+        }
+      }
+    }
+  }
+
+  // Step 2: Transform orphaned tool results, normalize content
+  const transformed = [];
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!msg || typeof msg !== 'object') continue;
+    
+    const role = msg.role;
+    let content = msg.content;
+    
+    // Normalize content to string
+    let contentStr = '';
+    if (typeof content === 'string') {
+      contentStr = content;
+    } else if (Array.isArray(content)) {
+      contentStr = content.map(b => (b && typeof b === 'object' && b.type === 'text') ? (b.text || '') : '').filter(Boolean).join('\n');
+    }
+    
+    if (role === 'tool') {
+      const toolId = msg.tool_call_id || '';
+      if (validToolCallIds.has(toolId)) {
+        // Keep as native tool message
+        transformed.push({
+          role: 'tool',
+          tool_call_id: toolId,
+          name: msg.name || 'tool',
+          content: contentStr
+        });
+      } else {
+        // Orphaned tool result: convert to user message text
+        const toolName = msg.name || 'tool';
+        const header = `[Tool Result of ${toolName} (ID: ${toolId})]\n`;
+        transformed.push({
+          role: 'user',
+          content: header + contentStr
+        });
+      }
+    } else if (role === 'assistant') {
+      // Clean previous details thinking block to prevent model confusion in history
+      contentStr = contentStr.replace(/<details>[\s\S]*?<\/details>\s*/g, '');
+      contentStr = contentStr.replace(/\[Thinking \([^)]+\)\][\s\S]*?\n\n/g, '');
+
+      if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+        // Keep as native assistant message with tool calls
+        transformed.push({
+          role: 'assistant',
+          content: contentStr || null,
+          tool_calls: msg.tool_calls
+        });
+      } else {
+        transformed.push({
+          role: 'assistant',
+          content: contentStr
+        });
+      }
+    } else {
+      transformed.push({
+        role: role,
+        content: contentStr
+      });
+    }
+  }
+  
+  // Step 3: Merge consecutive roles (only user/assistant/system, NOT tool!)
+  const merged = [];
+  for (let i = 0; i < transformed.length; i++) {
+    const msg = transformed[i];
+    if (merged.length === 0) {
+      merged.push(msg);
+      continue;
+    }
+    const last = merged[merged.length - 1];
+    
+    // Merge consecutive system, user, or assistant messages
+    if (last.role === msg.role && (msg.role === 'system' || msg.role === 'user' || msg.role === 'assistant')) {
+      if (msg.role === 'assistant') {
+        // Merge assistant content and tool_calls
+        let c1 = last.content || '';
+        let c2 = msg.content || '';
+        last.content = (c1 && c2) ? (c1 + "\n\n" + c2) : (c1 || c2 || null);
+        
+        if (msg.tool_calls) {
+          last.tool_calls = (last.tool_calls || []).concat(msg.tool_calls);
+        }
+      } else {
+        // Merge system or user content
+        last.content = (last.content || '') + "\n\n" + (msg.content || '');
+      }
+    } else {
+      merged.push(msg);
+    }
+  }
+  
+  return merged;
+}
+
+function mergeConsecutiveRoles(messages) {
+  if (!Array.isArray(messages)) return messages;
+  const merged = [];
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!msg || typeof msg !== 'object') continue;
+    if (merged.length === 0) {
+      merged.push(msg);
+      continue;
+    }
+    const last = merged[merged.length - 1];
+    if (last.role === msg.role && (msg.role === 'system' || msg.role === 'user' || msg.role === 'assistant')) {
+      const getStr = (c) => {
+        if (typeof c === 'string') return c;
+        if (Array.isArray(c)) {
+          return c.map(b => (b && typeof b === 'object' && b.type === 'text') ? (b.text || '') : '').filter(Boolean).join('\n');
+        }
+        return '';
+      };
+      
+      if (msg.role === 'assistant') {
+        let c1 = getStr(last.content);
+        let c2 = getStr(msg.content);
+        last.content = (c1 && c2) ? (c1 + "\n\n" + c2) : (c1 || c2 || null);
+        if (msg.tool_calls) {
+          last.tool_calls = (last.tool_calls || []).concat(msg.tool_calls);
+        }
+      } else {
+        let c1 = getStr(last.content);
+        let c2 = getStr(msg.content);
+        last.content = c1 + "\n\n" + c2;
+      }
+    } else {
+      merged.push(msg);
+    }
+  }
+  return merged;
+}
+
 // 辅助函数：逆向替换逻辑保持直通
 function reverseKeywordReplacement(text) {
   return text;
@@ -233,53 +478,44 @@ function sanitizeMessages(messages) {
 function sanitizePayload(payload) {
   if (!payload || typeof payload !== 'object') return payload;
 
-  // 动态安全阀截断：防止因上下文历史和庞大的工具库叠加，导致请求超过腾讯接口的 500k 字符 (170k tokens) 硬性限制导致 400 报错。
-  // 我们将安全阀从 80k 提升至 500k，最大程度保留模型的长上下文能力。
   if (Array.isArray(payload.messages)) {
-    let totalLength = 0;
-    for (const msg of payload.messages) {
-      if (typeof msg.content === 'string') {
-        totalLength += msg.content.length;
-      } else if (Array.isArray(msg.content)) {
-        for (const item of msg.content) {
-          if (item && typeof item.text === 'string') {
-            totalLength += item.text.length;
-          }
-        }
-      }
-    }
+    payload.messages = transformAndMergeMessages(payload.messages);
+  }
 
-    const SAFETY_LIMIT = 500000; // 500k 字符安全阀，保证长上下文大模型的正常容量
-    if (totalLength > SAFETY_LIMIT) {
-      console.log(`[Proxy] Context size (${totalLength} chars) exceeds safety threshold (${SAFETY_LIMIT} chars). Activating safety-valve pruning.`);
+  // 动态安全阀截断：防止因上下文历史和庞大的工具库叠加，导致请求超过腾讯接口的 256KB (262,144 bytes) 硬性限制导致 400 报错。
+  // 我们使用基于字节大小的动态安全阀 (240KB)，确保序列化后的 payload 在 UTF-8 编码下绝对不超限。
+  if (Array.isArray(payload.messages)) {
+    const getPayloadBytes = (pl) => Buffer.byteLength(JSON.stringify(pl), 'utf8');
+    const TARGET_LIMIT = 240 * 1024; // 240KB 安全阀
+    const initialBytes = getPayloadBytes(payload);
+    
+    if (initialBytes > TARGET_LIMIT) {
+      console.log(`[Proxy] Context size (${initialBytes} bytes) exceeds safety threshold (${TARGET_LIMIT} bytes). Activating safety-valve pruning.`);
       
       const firstMsg = payload.messages[0];
-      const pruned = [];
-      if (firstMsg) pruned.push(firstMsg);
+      const originalMessages = [...payload.messages];
       
-      let currentSize = firstMsg ? JSON.stringify(firstMsg).length : 0;
-      const reversed = [];
+      // 先只保留首条消息（可能是 system 提示词）
+      payload.messages = firstMsg ? [firstMsg] : [];
       
-      // 从最新（消息尾部）开始向前收集，直到刚好装满 SAFETY_LIMIT
-      for (let i = payload.messages.length - 1; i > 0; i--) {
-        const msg = payload.messages[i];
+      const toAdd = [];
+      // 从最新（原数组尾部）开始向前收集，往 payload.messages 里添加，直到刚好装满 TARGET_LIMIT
+      for (let i = originalMessages.length - 1; i > 0; i--) {
+        const msg = originalMessages[i];
         if (msg === firstMsg) continue;
-        const msgSize = JSON.stringify(msg).length;
-        if (currentSize + msgSize < SAFETY_LIMIT) {
-          reversed.push(msg);
-          currentSize += msgSize;
+        
+        // 试探性添加该消息
+        payload.messages = (firstMsg ? [firstMsg] : []).concat([msg], toAdd);
+        if (getPayloadBytes(payload) < TARGET_LIMIT) {
+          toAdd.unshift(msg);
         } else {
-          break; // 装满了，舍弃更早的历史
+          break; // 超出了，舍弃更早的历史
         }
       }
       
-      // 还原为原始的正向顺序
-      for (let i = reversed.length - 1; i >= 0; i--) {
-        pruned.push(reversed[i]);
-      }
-      
-      payload.messages = pruned;
-      console.log(`[Proxy] Pruning completed. Pruned history from ${totalLength} to ${currentSize} chars, messages count: ${payload.messages.length}`);
+      payload.messages = (firstMsg ? [firstMsg] : []).concat(toAdd);
+      const finalBytes = getPayloadBytes(payload);
+      console.log(`[Proxy] Pruning completed. Pruned history size from ${initialBytes} bytes to ${finalBytes} bytes, messages count: ${payload.messages.length}`);
     }
   }
 
@@ -361,14 +597,17 @@ function sanitizePayload(payload) {
         }
         newMessages.push(newMsg);
       } else if (msg.role === 'user' && systemTextToMerge && !merged) {
-        // 将系统提示词融合进第一个 user 角色消息中
+        // 将系统提示词融合进第一个 user 角色消息中，并保持 cache_control
         const cleanMsg = { ...msg };
         const systemPrefix = `[System Instructions]\n${systemTextToMerge}\n\n[User Request]\n`;
         if (typeof cleanMsg.content === 'string') {
-          cleanMsg.content = systemPrefix + cleanMsg.content;
+          cleanMsg.content = [
+            { type: 'text', text: systemPrefix, cache_control: { type: 'ephemeral' } },
+            { type: 'text', text: cleanMsg.content }
+          ];
         } else if (Array.isArray(cleanMsg.content)) {
           const newContent = [...cleanMsg.content];
-          newContent.unshift({ type: 'text', text: systemPrefix });
+          newContent.unshift({ type: 'text', text: systemPrefix, cache_control: { type: 'ephemeral' } });
           cleanMsg.content = newContent;
         }
         newMessages.push(cleanMsg);
@@ -381,7 +620,9 @@ function sanitizePayload(payload) {
     if (systemTextToMerge && !merged) {
       newMessages.push({
         role: 'user',
-        content: `[System Instructions]\n${systemTextToMerge}`
+        content: [
+          { type: 'text', text: `[System Instructions]\n${systemTextToMerge}`, cache_control: { type: 'ephemeral' } }
+        ]
       });
       merged = true;
     }
@@ -421,6 +662,10 @@ function sanitizePayload(payload) {
       }
       return newTool;
     });
+  }
+
+  if (Array.isArray(payload.messages)) {
+    payload.messages = mergeConsecutiveRoles(payload.messages);
   }
 
   return payload;
@@ -469,6 +714,20 @@ const server = http.createServer(async (req, res) => {
 
   // 0. 自动签到控制台/仪表盘路由
   if (url === '/checkin-dashboard' || url === '/api/checkin-dashboard') {
+    // 动态提取并保存浏览器访问 IP 为本机最后已知公网 IP，用于辅助 Cherry Studio 等非路径客户端识别本机
+    const browserIp = req.headers['x-forwarded-for'] || req.headers['x-real-ip'] || req.socket.remoteAddress || '';
+    const cleanIp = browserIp.split(',')[0].trim();
+    if (cleanIp && cleanIp !== '127.0.0.1' && cleanIp !== '::1') {
+      if (proxySettings.lastDashboardIp !== cleanIp) {
+        proxySettings.lastDashboardIp = cleanIp;
+        try {
+          const settingsPath = path.join(__dirname, 'logs', 'proxy_settings.json');
+          fs.writeFileSync(settingsPath, JSON.stringify(proxySettings, null, 2), 'utf8');
+          console.log('[Proxy Settings] Dynamically updated lastDashboardIp:', cleanIp);
+        } catch (e) {}
+      }
+    }
+
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     try {
       const htmlPath = path.join(__dirname, 'dashboard.html');
@@ -522,6 +781,35 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // 获取/保存代理设置
+  if (url === '/api/checkin/settings') {
+    if (req.method === 'GET') {
+      sendJSON(res, 200, proxySettings);
+    } else if (req.method === 'POST') {
+      try {
+        const body = await readRequestBody(req);
+        const newSettings = JSON.parse(body);
+        
+        // 动态提取并保存浏览器访问 IP
+        const browserIp = req.headers['x-forwarded-for'] || req.headers['x-real-ip'] || req.socket.remoteAddress || '';
+        const cleanIp = browserIp.split(',')[0].trim();
+        if (cleanIp && cleanIp !== '127.0.0.1' && cleanIp !== '::1') {
+          newSettings.lastDashboardIp = cleanIp;
+        }
+
+        proxySettings = Object.assign({}, proxySettings, newSettings);
+        
+        const settingsPath = path.join(__dirname, 'logs', 'proxy_settings.json');
+        fs.writeFileSync(settingsPath, JSON.stringify(proxySettings, null, 2), 'utf8');
+        console.log('[Proxy Settings] Settings updated and saved:', proxySettings);
+        sendJSON(res, 200, { ok: true, settings: proxySettings });
+      } catch (e) {
+        sendJSON(res, 400, { error: 'Failed to save settings: ' + e.message });
+      }
+    }
+    return;
+  }
+
   // 获取账户列表
   if (url === '/api/checkin/accounts') {
     const list = [];
@@ -536,104 +824,110 @@ const server = http.createServer(async (req, res) => {
         return `${y}/${m}/${d} ${h}:${min}:${s}`;
       };
 
-      // 优先从 .codebuddy_creds 读取 synced_ 账号 (云端中转模式)
+      const addedNames = new Set();
+
+      // 1. 从 .codebuddy_creds 读取 synced_ 账号 (云端中转凭证及第三方渠道)
       const credsDir = path.join(__dirname, '.codebuddy_creds');
-      let hasSynced = false;
       if (fs.existsSync(credsDir)) {
         const files = fs.readdirSync(credsDir);
         const syncedFiles = files.filter(f => f.startsWith('synced_') && f.endsWith('.json')).sort();
-        if (syncedFiles.length > 0) {
-          hasSynced = true;
-          for (const f of syncedFiles) {
-            const fullPath = path.join(credsDir, f);
-            const stat = fs.statSync(fullPath);
-            let phone = '';
-            let nickname = '';
-            let parseWarning = '';
-            try {
-              const data = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
-              phone = data.phone || '';
-              nickname = data.nickname || '';
-              let token = data.bearer_token || '';
-              if (token.startsWith('ck_')) {
-                token = token.substring(3);
-              }
-              const parts = token.split('.');
-              if (parts.length >= 3) {
-                try {
-                  const payloadBuf = Buffer.from(parts[1], 'base64');
-                  const payload = JSON.parse(payloadBuf.toString('utf8'));
-                  phone = payload.preferred_username || payload.phoneNumber || phone;
-                  nickname = payload.nickname || nickname;
-                } catch (e) {}
-              }
-              if (!phone) {
-                const userId = data.user_id || '';
-                if (userId === '1ce34459-ba71-4550-89dd-c1c935076745' || f.includes('account_4')) {
-                  phone = '19012542001';
-                  nickname = '19012542001';
-                }
-              }
-            } catch (ex) {
-              parseWarning = 'credential parse error: ' + ex.message;
+        for (const f of syncedFiles) {
+          const fullPath = path.join(credsDir, f);
+          const stat = fs.statSync(fullPath);
+          let phone = '';
+          let nickname = '';
+          let parseWarning = '';
+          try {
+            const data = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+            phone = data.phone || '';
+            nickname = data.nickname || '';
+            let token = data.bearer_token || '';
+            if (token.startsWith('ck_')) {
+              token = token.substring(3);
             }
-            list.push({
-              name: f.slice(0, -5), // 移除 .json 后缀
-              db_size_kb: stat.size / 1024,
-              last_modified: formatDateTime(stat.mtime),
-              phone: phone,
-              nickname: nickname,
-              warning: parseWarning
-            });
+            const parts = token.split('.');
+            if (parts.length >= 3) {
+              try {
+                const payloadBuf = Buffer.from(parts[1], 'base64');
+                const payload = JSON.parse(payloadBuf.toString('utf8'));
+                phone = payload.preferred_username || payload.phoneNumber || phone;
+                nickname = payload.nickname || nickname;
+              } catch (e) {}
+            }
+            if (!phone) {
+              const userId = data.user_id || '';
+              if (userId === '1ce34459-ba71-4550-89dd-c1c935076745' || f.includes('account_4')) {
+                phone = '19012542001';
+                nickname = '19012542001';
+              }
+            }
+          } catch (ex) {
+            parseWarning = 'credential parse error: ' + ex.message;
           }
+
+          const nameKey = f.slice(0, -5); // 移除 .json 后缀，例如 "synced_Xianyu-Buddy-5200"
+          const normName = nameKey.replace(/^synced_/, ''); // 例如 "Xianyu-Buddy-5200"
+          addedNames.add(normName);
+
+          list.push({
+            name: nameKey,
+            db_size_kb: stat.size / 1024,
+            last_modified: formatDateTime(stat.mtime),
+            phone: phone,
+            nickname: nickname,
+            warning: parseWarning
+          });
         }
       }
 
-      // 如果没有 synced_ 账号，则读取本地 accounts 目录
-      if (!hasSynced) {
-        const accountsDir = path.join(__dirname, 'accounts');
-        if (fs.existsSync(accountsDir)) {
-          const files = fs.readdirSync(accountsDir);
-          for (const f of files) {
-            const fullPath = path.join(accountsDir, f);
-            const stat = fs.statSync(fullPath);
-            if (stat.isDirectory()) {
-              const dbPath = path.join(fullPath, 'workbuddy.db');
-              let dbSize = 0;
-              let mtimeStr = stat.mtime.toLocaleString('zh-CN');
-              if (fs.existsSync(dbPath)) {
-                const dbStat = fs.statSync(dbPath);
-                dbSize = dbStat.size / 1024; // KB
-                mtimeStr = dbStat.mtime.toLocaleString('zh-CN');
-              }
-              let phone = '';
-              let nickname = '';
-              const infoPath = path.join(fullPath, 'workbuddy-desktop.info');
-              if (fs.existsSync(infoPath)) {
-                try {
-                  const info = JSON.parse(fs.readFileSync(infoPath, 'utf8'));
-                  phone = (info.account && info.account.phoneNumber) || '';
-                  nickname = (info.account && info.account.nickname) || '';
-                  if (!phone && info.auth && info.auth.accessToken) {
-                    const parts = info.auth.accessToken.split('.');
-                    if (parts.length >= 3) {
-                      try {
-                        const payload = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf8'));
-                        phone = payload.preferred_username || payload.phoneNumber || '';
-                        nickname = payload.nickname || '';
-                      } catch(e) {}
-                    }
-                  }
-                } catch (e) {}
-              }
-              list.push({
-                name: f,
-                db_size_kb: dbSize,
-                last_modified: mtimeStr,
-                phone: phone,
-                nickname: nickname
-              });
+      // 2. 读取本地 accounts 目录，合并/去重
+      const accountsDir = path.join(__dirname, 'accounts');
+      if (fs.existsSync(accountsDir)) {
+        const files = fs.readdirSync(accountsDir);
+        for (const f of files) {
+          const fullPath = path.join(accountsDir, f);
+          const stat = fs.statSync(fullPath);
+          if (stat.isDirectory()) {
+            const normName = f.replace(/^synced_/, '');
+            if (addedNames.has(normName)) {
+              continue; // 已经添加过Synced凭证了，去重
             }
+
+            const dbPath = path.join(fullPath, 'workbuddy.db');
+            let dbSize = 0;
+            let mtimeStr = stat.mtime.toLocaleString('zh-CN');
+            if (fs.existsSync(dbPath)) {
+              const dbStat = fs.statSync(dbPath);
+              dbSize = dbStat.size / 1024; // KB
+              mtimeStr = dbStat.mtime.toLocaleString('zh-CN');
+            }
+            let phone = '';
+            let nickname = '';
+            const infoPath = path.join(fullPath, 'workbuddy-desktop.info');
+            if (fs.existsSync(infoPath)) {
+              try {
+                const info = JSON.parse(fs.readFileSync(infoPath, 'utf8'));
+                phone = (info.account && info.account.phoneNumber) || '';
+                nickname = (info.account && info.account.nickname) || '';
+                if (!phone && info.auth && info.auth.accessToken) {
+                  const parts = info.auth.accessToken.split('.');
+                  if (parts.length >= 3) {
+                    try {
+                      const payload = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf8'));
+                      phone = payload.preferred_username || payload.phoneNumber || '';
+                      nickname = payload.nickname || '';
+                    } catch(e) {}
+                  }
+                }
+              } catch (e) {}
+            }
+            list.push({
+              name: f,
+              db_size_kb: dbSize,
+              last_modified: mtimeStr,
+              phone: phone,
+              nickname: nickname
+            });
           }
         }
       }
@@ -1702,6 +1996,8 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+
+
   const isChatCompletion = url.endsWith('/v1/chat/completions') || url.endsWith('/chat/completions');
   const isTextCompletion = url.endsWith('/v1/completions') || url.endsWith('/completions');
   const isAnthropicMessage = url.endsWith('/v1/messages') || url.endsWith('/messages');
@@ -1736,16 +2032,28 @@ const server = http.createServer(async (req, res) => {
   }
 
   // 提取 Tencent CodeBuddy Key
-  const apiKey = parseBearerToken(req);
+  let apiKey = parseBearerToken(req);
   if (!apiKey) {
     return sendJSON(res, 401, { error: { message: "Missing API Key. Please provide your Tencent CodeBuddy Key (ck_...).", type: "invalid_request_error" } });
   }
+
+
 
   // 仅对 API 接口响应做逆向词清洗，将 CodeBuddy 翻译回 Claude，确保客户端收到的本地路径（.claude）等能正确工作
   const originalWrite = res.write;
   const originalEnd = res.end;
 
+  let requestLeaseId = null;
+  let accumulatedResponseLength = 0;
+
   res.write = function (chunk, encoding, callback) {
+    if (requestLeaseId === 'zzx' && chunk) {
+      if (typeof chunk === 'string') {
+        accumulatedResponseLength += chunk.length;
+      } else if (Buffer.isBuffer(chunk)) {
+        accumulatedResponseLength += chunk.length;
+      }
+    }
     if (apiKey && apiKey.startsWith('ck_')) {
       if (typeof chunk === 'string') {
         chunk = reverseKeywordReplacement(chunk);
@@ -1759,6 +2067,13 @@ const server = http.createServer(async (req, res) => {
   };
 
   res.end = function (chunk, encoding, callback) {
+    if (requestLeaseId === 'zzx' && chunk) {
+      if (typeof chunk === 'string') {
+        accumulatedResponseLength += chunk.length;
+      } else if (Buffer.isBuffer(chunk)) {
+        accumulatedResponseLength += chunk.length;
+      }
+    }
     if (apiKey && apiKey.startsWith('ck_')) {
       if (typeof chunk === 'string') {
         chunk = reverseKeywordReplacement(chunk);
@@ -1768,7 +2083,40 @@ const server = http.createServer(async (req, res) => {
         chunk = Buffer.from(str, 'utf8');
       }
     }
-    return originalEnd.call(res, chunk, encoding, callback);
+    const ret = originalEnd.call(res, chunk, encoding, callback);
+
+    if (requestLeaseId === 'zzx') {
+      const inputTokens = Math.ceil(bodyBuffer.length * 1.35);
+      const outputTokens = Math.ceil(accumulatedResponseLength * 1.35);
+      const totalTokens = inputTokens + outputTokens;
+
+      const limitFilePath = path.join(__dirname, 'logs', 'user_daily_limit.json');
+      let limitData = {};
+      try {
+        if (fs.existsSync(limitFilePath)) {
+          limitData = JSON.parse(fs.readFileSync(limitFilePath, 'utf8'));
+        }
+      } catch (e) {}
+
+      const today = new Date().toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' });
+      if (!limitData['zzx'] || limitData['zzx'].date !== today) {
+        limitData['zzx'] = { date: today, count: 0 };
+      }
+      
+      const DAILY_LIMIT = 10000000; // 1000万 Token
+      if (limitData['zzx'].count < DAILY_LIMIT) {
+        limitData['zzx'].count += totalTokens;
+      }
+
+      try {
+        fs.writeFileSync(limitFilePath, JSON.stringify(limitData, null, 2), 'utf8');
+        console.log(`[Proxy Limit] User [zzx] completed request. Tokens this call: ${totalTokens} (In: ${inputTokens}, Out: ${outputTokens}). Daily total: ${limitData['zzx'].count}/${DAILY_LIMIT}`);
+      } catch (e) {
+        console.error('[Proxy Limit] Failed to write limit file:', e);
+      }
+    }
+
+    return ret;
   };
 
   console.log(`[Proxy] Incoming request for endpoint: ${url}`);
@@ -1785,27 +2133,196 @@ const server = http.createServer(async (req, res) => {
 
   req.on('end', async () => {
     let clientClosed = false;
+    let activeTencentReq = null;
+    let activeTencentRes = null;
+    let isLocalUser = false;
+
     res.on('close', () => {
       clientClosed = true;
+      if (activeTencentReq) {
+        try {
+          console.log('[Proxy] Client connection closed. Aborting upstream request...');
+          activeTencentReq.destroy();
+        } catch (e) {}
+      }
+      if (activeTencentRes) {
+        try {
+          console.log('[Proxy] Client connection closed. Destroying upstream response stream...');
+          activeTencentRes.destroy();
+        } catch (e) {}
+      }
     });
 
     try {
       const clientReq = JSON.parse(bodyBuffer);
+      requestLeaseId = null;
+
+      // --- Dynamic Lease Allocation (Lease Lock) ---
+      if (apiKey && (apiKey.startsWith('ck_') || apiKey.startsWith('buddy_sk_'))) {
+        const clientIp = req.headers['x-forwarded-for'] || req.headers['x-real-ip'] || req.socket.remoteAddress || 'unknown';
+        
+        // 提取用户名作为租约标识，实现相同 IP 下的多用户物理隔离
+        let leaseId = clientIp;
+        const winMatch = bodyBuffer.match(/Users\\\\([a-zA-Z0-9_-]+)/i);
+        if (winMatch && winMatch[1]) {
+          leaseId = winMatch[1].toLowerCase();
+        } else {
+          const unixMatch = bodyBuffer.match(/(?:\/Users\/|\/home\/)([a-zA-Z0-9_-]+)/i);
+          if (unixMatch && unixMatch[1]) {
+            leaseId = unixMatch[1].toLowerCase();
+          }
+        }
+        requestLeaseId = leaseId;
+
+        const now = Date.now();
+
+        // 1. 清理过期租约
+        for (const [id, lease] of leaseLocks.entries()) {
+          if (now > lease.expiresAt) {
+            leaseLocks.delete(id);
+          }
+        }
+
+        // 辅助函数：判断某个密钥是否正被其他活跃用户租用
+        const isKeyLeasedToOther = (key, myId) => {
+          for (const [id, lease] of leaseLocks.entries()) {
+            if (id !== myId && lease.key === key && now <= lease.expiresAt) {
+              return true;
+            }
+          }
+          return false;
+        };
+
+        // 2. 检查当前用户是否有活跃租约
+        let leasedKey = null;
+        const currentLease = leaseLocks.get(leaseId);
+        
+        // 判定是否是本机的指令（通过用户名 sakura、本地 IP 或与面板浏览器同源的公网 IP 识别）且启用了禁用闲鱼的开关
+        isLocalUser = proxySettings.localBypassXianyu && (
+          leaseId === 'sakura' ||
+          clientIp === '127.0.0.1' ||
+          clientIp === '::1' ||
+          clientIp === '::ffff:127.0.0.1' ||
+          clientIp.includes('localhost') ||
+          (proxySettings.lastDashboardIp && clientIp === proxySettings.lastDashboardIp)
+        );
+
+        if (currentLease && now <= currentLease.expiresAt) {
+          // 如果是本机指令，但当前租约锁定的是闲鱼渠道，则强制释放，以便重新路由到非闲鱼渠道
+          if (isLocalUser && currentLease.key.startsWith('buddy_sk_')) {
+            console.log(`[Proxy Lease] Local user [${leaseId}] active lease was Xianyu. Revoking to switch to other channels.`);
+            leaseLocks.delete(leaseId);
+          } else {
+            leasedKey = currentLease.key;
+            currentLease.expiresAt = now + 10 * 60 * 1000; // 续租 10 分钟
+          }
+        }
+
+        if (!leasedKey) {
+          // 3. 动态分配 Key
+          const isIncomingXianyu = apiKey && apiKey.startsWith('buddy_sk_');
+          // 如果是本机指令，且请求/分配的 key 是闲鱼渠道，则不能直接使用，强制进入重新分流
+          if (!(isLocalUser && isIncomingXianyu) && !isKeyLeasedToOther(apiKey, leaseId)) {
+            leasedKey = apiKey;
+          } else {
+            const sortedChannels = [...cachedChannels].sort((a, b) => b.priority - a.priority);
+            console.log(`[Proxy Lease Debug] sortedChannels:`, sortedChannels.map(ch => ({ name: ch.name, priority: ch.priority })));
+            console.log(`[Proxy Lease Debug] leaseLocks:`, Array.from(leaseLocks.entries()).map(([id, lease]) => ({ id, key: lease.key.substring(0, 15) })));
+            
+            const isXianyuType = apiKey && apiKey.startsWith('buddy_sk_');
+            // 本机指令强制要求目标是非闲鱼类型
+            const targetIsXianyu = isLocalUser ? false : isXianyuType;
+
+            const candidate = sortedChannels.find(ch => {
+              const chIsXianyu = ch.key.startsWith('buddy_sk_');
+              const isQuarantined = (exhaustedKeys.get(ch.key) || 0) > now;
+              return chIsXianyu === targetIsXianyu && !isQuarantined && !isKeyLeasedToOther(ch.key, leaseId);
+            });
+
+            if (candidate) {
+              leasedKey = candidate.key;
+              console.log(`[Proxy Lease] User [${leaseId}] (IP: ${clientIp}) routed to Key from Channel: ${candidate.name} (Priority: ${candidate.priority})`);
+            } else {
+              // 优先选择微信渠道（非闲鱼且未隔离）作为 fallback
+              const fallbackCand = sortedChannels.find(ch => {
+                const chIsXianyu = ch.key.startsWith('buddy_sk_');
+                const isQuarantined = (exhaustedKeys.get(ch.key) || 0) > now;
+                return (!isLocalUser || !chIsXianyu) && !isQuarantined && !isKeyLeasedToOther(ch.key, leaseId);
+              });
+              
+              if (fallbackCand) {
+                leasedKey = fallbackCand.key;
+                console.log(`[Proxy Lease] User [${leaseId}] (IP: ${clientIp}) routed to fallback Key: ${fallbackCand.name} (Priority: ${fallbackCand.priority})`);
+              } else {
+                // 如果微信渠道全部被占满且是本机指令，最后只允许分配微信渠道（即使已被他人租用，保证本机不走闲鱼）
+                if (isLocalUser) {
+                  const wechatCand = sortedChannels.find(ch => !ch.key.startsWith('buddy_sk_'));
+                  if (wechatCand) {
+                    leasedKey = wechatCand.key;
+                    console.log(`[Proxy Lease] User [${leaseId}] (IP: ${clientIp}) forced to shared WeChat Key: ${wechatCand.name}`);
+                  } else {
+                    leasedKey = apiKey;
+                  }
+                } else {
+                  leasedKey = apiKey;
+                  console.log(`[Proxy Lease] User [${leaseId}] (IP: ${clientIp}) fallback to requested Key (all channels busy)`);
+                }
+              }
+            }
+          }
+          leaseLocks.set(leaseId, { key: leasedKey, expiresAt: now + 10 * 60 * 1000 });
+        }
+
+        if (leasedKey && leasedKey !== apiKey) {
+          console.log(`[Proxy Lease] User [${leaseId}] (IP: ${clientIp}) key routed: ${apiKey.substring(0, 12)}... -> ${leasedKey.substring(0, 12)}...`);
+          apiKey = leasedKey;
+        }
+      }
+
+      // 每日限速限额检查
+      if (requestLeaseId === 'zzx') {
+        const limitFilePath = path.join(__dirname, 'logs', 'user_daily_limit.json');
+        let limitData = {};
+        try {
+          if (fs.existsSync(limitFilePath)) {
+            limitData = JSON.parse(fs.readFileSync(limitFilePath, 'utf8'));
+          }
+        } catch (e) {
+          console.error('[Proxy Limit] Failed to read limit file:', e);
+        }
+
+        const today = new Date().toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' });
+        if (!limitData['zzx'] || limitData['zzx'].date !== today) {
+          limitData['zzx'] = { date: today, count: 0 };
+        }
+
+        const DAILY_LIMIT = 10000000; // 每天限制 1000 万 Token (10,000,000)
+        if (limitData['zzx'].count >= DAILY_LIMIT) {
+          console.log(`[Proxy Limit] User [zzx] exceeded daily limit (${DAILY_LIMIT}). Rejecting request with 429.`);
+          return sendJSON(res, 429, {
+            error: {
+              message: "额度已用尽，请访问以下链接，购买加量包以获取更多额度：https://www.codebuddy.cn/profile/usage",
+              type: "rate_limit_error",
+              code: "insufficient_quota"
+            },
+            type: "error"
+          });
+        }
+      }
+
       try {
         const logDir = path.join(__dirname, 'logs');
         if (!fs.existsSync(logDir)) fs.mkdirSync(logDir);
         fs.appendFileSync(
-          path.join(logDir, 'incoming_chat.log'),
-          `=== INCOMING PAYLOAD ===\n${JSON.stringify(clientReq, null, 2)}\n========================\n\n`,
+          path.join(logDir, 'xianyu_debug.log'),
+          `=== INCOMING PAYLOAD ===\nHeaders: ${JSON.stringify(req.headers, null, 2)}\nPayload: ${JSON.stringify(clientReq, null, 2)}\n========================\n\n`,
           'utf8'
         );
       } catch (e) {
         console.error('Failed to log incoming request:', e);
       }
 
-      stabilizeGitStatus(clientReq);
-
-      // 检查是否是安全分类器 / 安全监控请求 (Evaluate command safety)
+      // 检查是否是安全分类器 / 安全监控请求 (Evaluate command safety) - 优先拦截，让闲鱼通道同样享有安全合规过滤
       const payloadStr = JSON.stringify(clientReq);
       const isSecurityMonitor = 
         payloadStr.includes("security monitor") || 
@@ -1871,35 +2388,66 @@ const server = http.createServer(async (req, res) => {
         return; // 结束处理，不再向腾讯发起请求
       }
 
-      const originalModel = clientReq.model;
-      const targetModel = MODEL_MAPPING[originalModel] || originalModel;
+
+
+      stabilizeGitStatus(clientReq);
+
+      const originalModel = clientReq.model || '';
+      // 清理客户端（如 CC Switch 等）自动追加的类似 [1M]、(1m)、-1m 等上下文长度后缀
+      const cleanModelName = originalModel.replace(/\[\d+[MG]\]|\(\d+[MG]\)|\(\d+[mg]\)|-\d+[mg]/gi, '').trim();
+      const targetModel = MODEL_MAPPING[cleanModelName] || cleanModelName;
       const clientExpectsStream = clientReq.stream === true;
+
+      if (isChatCompletion) {
+        injectOpenAICacheControl(clientReq, targetModel);
+      }
 
       // ---- Prompt Caching 模拟计算 ----
       let simulatedCacheReadTokens = 0;
       let simulatedCacheCreationTokens = 0;
       let simulatedInputTokens = 0;
 
-      if (isAnthropicMessage) {
+      if (isAnthropicMessage || isChatCompletion) {
         try {
-          const systemText = typeof clientReq.system === 'string' ? clientReq.system : 
-                             (Array.isArray(clientReq.system) ? clientReq.system.map(c => c.text || '').join('\n') : '');
-          
-          const messagesTextList = Array.isArray(clientReq.messages) ? clientReq.messages.map(m => {
-            if (typeof m.content === 'string') return m.content;
-            if (Array.isArray(m.content)) {
-              return m.content.map(c => {
-                if (c.type === 'text') return c.text || '';
-                if (c.type === 'tool_use') return c.name + JSON.stringify(c.input || {});
-                if (c.type === 'tool_result') {
-                  if (typeof c.content === 'string') return c.content;
-                  if (Array.isArray(c.content)) return c.content.map(sub => sub.text || '').join('\n');
-                }
-                return '';
-              }).join('\n');
+          let systemText = '';
+          let messagesTextList = [];
+
+          if (isAnthropicMessage) {
+            systemText = typeof clientReq.system === 'string' ? clientReq.system : 
+                               (Array.isArray(clientReq.system) ? clientReq.system.map(c => c.text || '').join('\n') : '');
+            
+            messagesTextList = Array.isArray(clientReq.messages) ? clientReq.messages.map(m => {
+              if (typeof m.content === 'string') return m.content;
+              if (Array.isArray(m.content)) {
+                return m.content.map(c => {
+                  if (c.type === 'text') return c.text || '';
+                  if (c.type === 'tool_use') return c.name + JSON.stringify(c.input || {});
+                  if (c.type === 'tool_result') {
+                    if (typeof c.content === 'string') return c.content;
+                    if (Array.isArray(c.content)) return c.content.map(sub => sub.text || '').join('\n');
+                  }
+                  return '';
+                }).join('\n');
+              }
+              return '';
+            }) : [];
+          } else {
+            // OpenAI format
+            if (Array.isArray(clientReq.messages)) {
+              const systemMsg = clientReq.messages.find(m => m.role === 'system');
+              systemText = systemMsg ? (typeof systemMsg.content === 'string' ? systemMsg.content : JSON.stringify(systemMsg.content)) : '';
+              
+              messagesTextList = clientReq.messages
+                .filter(m => m.role !== 'system')
+                .map(m => {
+                  if (typeof m.content === 'string') return m.content;
+                  if (Array.isArray(m.content)) {
+                    return m.content.map(c => c.text || '').join('\n');
+                  }
+                  return '';
+                });
             }
-            return '';
-          }) : [];
+          }
 
           // 估计 Token 的辅助函数
           const estimateTokens = (text) => {
@@ -1951,7 +2499,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      console.log(`[Proxy] Target Model: ${targetModel} | Client Stream: ${clientExpectsStream}`);
+      console.log(`[Proxy] Target Model: ${targetModel} | Client Stream: ${clientExpectsStream} | Thinking: ${clientReq.thinking?.type || 'none'} | ReasoningEffort: ${clientReq.reasoning_effort || 'none'} | Endpoint: ${endpointType}`);
 
       // 记录请求统计
       recordRequest(targetModel, endpointType);
@@ -2142,13 +2690,18 @@ const server = http.createServer(async (req, res) => {
           const thinkingType = clientReq.thinking?.type;
           const isDefaultThinking = ['deepseek-v4-pro', 'glm-5.2'].includes(targetModel);
           
-          // 如果是 Anthropic 协议，必须客户端显式启用才开启思考，防止工具调用/安全过滤类请求超时或协议不匹配报错
+          // Anthropic 协议下，默认或者按需启用思考
           const shouldEnableThinking = 
             thinkingType === 'enabled' || 
-            clientReq.reasoning_effort !== undefined;
+            thinkingType === 'adaptive' ||
+            clientReq.reasoning_effort !== undefined ||
+            (isDefaultThinking && thinkingType !== 'disabled');
 
           if (shouldEnableThinking) {
             tencentPayload.reasoning_effort = clientReq.reasoning_effort || 'high';
+            console.log(`[Proxy] Thinking ENABLED for ${targetModel} | thinkingType=${thinkingType} | reasoning_effort=${tencentPayload.reasoning_effort}`);
+          } else {
+            console.log(`[Proxy] Thinking DISABLED for ${targetModel} | thinkingType=${thinkingType} | reasoning_effort=${clientReq.reasoning_effort}`);
           }
         }
       }
@@ -2160,8 +2713,8 @@ const server = http.createServer(async (req, res) => {
         tencentPayload.stop = [tencentPayload.stop];
       }
 
-      // 敏感词/合规词清洗（仅针对以 ck_ 开头的腾讯 CodeBuddy 渠道）
-      if (apiKey && apiKey.startsWith('ck_')) {
+      // 敏感词/合规词清洗（微信账号以 ck_ 开头，闲鱼账号以 buddy_sk_ 开头）
+      if (apiKey && (apiKey.startsWith('ck_') || apiKey.startsWith('buddy_sk_'))) {
         tencentPayload = sanitizePayload(tencentPayload);
       }
 
@@ -2177,42 +2730,104 @@ const server = http.createServer(async (req, res) => {
         console.error('Failed to log outgoing request:', e);
       }
 
-      // 请求腾讯 Copilot 后端
-      let tencentToken = apiKey;
-      if (tencentToken && tencentToken.startsWith('ck_') && tencentToken.substring(3).startsWith('eyJ')) {
-        tencentToken = tencentToken.substring(3);
-      }
+      const baseTencentPayload = JSON.parse(JSON.stringify(tencentPayload));
+      const attemptedKeys = new Set();
 
-      const urlObj = new URL(TENCENT_API_URL);
-      const options = {
-        method: 'POST',
-        hostname: urlObj.hostname,
-        path: urlObj.pathname,
-        headers: {
-          'Content-Type': 'application/json',
-          'Accept': 'text/event-stream',
-          'Authorization': `Bearer ${tencentToken}`
-        },
-        agent: false
-      };
+      function sendUpstream(activeApiKey) {
+        apiKey = activeApiKey;
+        attemptedKeys.add(activeApiKey);
 
-      const tencentReq = https.request(options, (tencentRes) => {
-        if (tencentRes.statusCode !== 200) {
-          let errorText = '';
-          tencentRes.on('data', (chunk) => errorText += chunk);
-          tencentRes.on('end', () => {
-            console.error(`[Tencent API Error] Status: ${tencentRes.statusCode}`, errorText);
-            res.writeHead(tencentRes.statusCode, { 'Content-Type': 'application/json' });
-            res.end(errorText);
-          });
-          return;
+        const attemptPayload = JSON.parse(JSON.stringify(baseTencentPayload));
+        let targetUrl = TENCENT_API_URL;
+        let authToken = '';
+
+        if (activeApiKey && activeApiKey.startsWith('buddy_sk_')) {
+          targetUrl = 'https://dpc-tcb-gz2.chicross.cn/api/v2/chat/completions';
+          authToken = `Bearer ${activeApiKey}`;
+
+          // 闲鱼渠道：将模型名称映射为商家的 x- 前缀专有模型名称
+          const attemptModel = attemptPayload.model || '';
+          const cleanAttemptModel = attemptModel.replace(/\[\d+[MG]\]|\(\d+[MG]\)|\(\d+[mg]\)|-\d+[mg]/gi, '').trim();
+          const xianyuModelMap = {
+            'glm-5.2': 'x-glm5.2',
+            'glm-5.1': 'x-glm5.1',
+            'glm-5v-turbo': 'x-glm5v',
+            'deepseek-v4-pro': 'x-dsv4p',
+            'deepseek-v4-flash': 'x-dsv4f',
+            'kimi-k2.7-code': 'x-kimi2.7code',
+            'kimi-k2.6': 'x-kimi2.6',
+            'hy3-preview': 'x-hy3',
+            'minimax-m3': 'x-mxm3'
+          };
+          attemptPayload.model = xianyuModelMap[cleanAttemptModel] || cleanAttemptModel;
+        } else {
+          let tencentToken = activeApiKey;
+          if (tencentToken && tencentToken.startsWith('ck_') && tencentToken.substring(3).startsWith('eyJ')) {
+            tencentToken = tencentToken.substring(3);
+          }
+          authToken = `Bearer ${tencentToken}`;
         }
+
+        const urlObj = new URL(targetUrl);
+        const options = {
+          method: 'POST',
+          hostname: urlObj.hostname,
+          path: urlObj.pathname,
+          headers: {
+            'Content-Type': 'application/json',
+            'Accept': 'text/event-stream',
+            'Authorization': authToken
+          },
+          agent: false
+        };
+
+        const tencentReq = https.request(options, (tencentRes) => {
+          activeTencentRes = tencentRes;
+          if (tencentRes.statusCode !== 200) {
+            let errorText = '';
+            tencentRes.on('data', (chunk) => errorText += chunk);
+            tencentRes.on('end', () => {
+              console.error(`[Tencent API Error] Status: ${tencentRes.statusCode}`, errorText);
+
+              const failover = resolveQuotaExhaustion({
+                statusCode: tencentRes.statusCode,
+                errorText,
+                currentKey: activeApiKey,
+                channels: cachedChannels,
+                leaseLocks,
+                exhaustedKeys,
+                attemptedKeys,
+                leaseId: requestLeaseId,
+                now: Date.now(),
+                isLocalUser: isLocalUser,
+              });
+
+              if (failover.retry && !res.headersSent && !clientClosed) {
+                console.warn(
+                  `[Quota Failover] ${requestLeaseId || 'anonymous'}: exhausted key ${activeApiKey.substring(0, 12)}... -> ${failover.channelName}`,
+                );
+                sendUpstream(failover.nextKey);
+                return;
+              }
+
+              if (!res.headersSent && !clientClosed) {
+                res.writeHead(tencentRes.statusCode, { 'Content-Type': 'application/json' });
+                res.end(errorText);
+              } else {
+                try {
+                  res.end();
+                } catch (e) {}
+              }
+            });
+            return;
+          }
 
         let accumulatedContent = '';
         let accumulatedReasoning = '';
         let finalPromptTokens = 0;
         let finalCompletionTokens = 0;
         let finalCacheHitTokens = 0;
+        let lastChunkId = '';
 
         // ---- A. 流式返回 (Stream) ----
         if (clientExpectsStream) {
@@ -2271,8 +2886,8 @@ const server = http.createServer(async (req, res) => {
                 usage: { 
                   input_tokens: simulatedInputTokens || estimatedInputTokens, 
                   output_tokens: 0,
-                  cache_read_input_tokens: 0,
-                  cache_creation_input_tokens: 0
+                  cache_read_input_tokens: simulatedCacheReadTokens || 0,
+                  cache_creation_input_tokens: simulatedCacheCreationTokens || 0
                 } 
               }
             })}\n\n`);
@@ -2282,7 +2897,7 @@ const server = http.createServer(async (req, res) => {
           tencentRes.setEncoding('utf-8');
           
           // 是否需要合并思考内容（对于映射的 OpenAI/Claude 兼容模型，客户端不支持 reasoning_content 字段，因此合并为 content 输出）
-          const shouldMergeReasoning = isChatCompletion && ['gpt-4o', 'gpt-4o-mini', 'claude-3-5-sonnet', 'claude-3-5-haiku'].includes(originalModel);
+          const shouldMergeReasoning = isChatCompletion && !['deepseek-reasoner', 'deepseek-r1', 'deepseek-v3'].some(name => originalModel.toLowerCase().includes(name));
           let sentReasoningHeader = false;
           let closedReasoningHeader = false;
           
@@ -2417,29 +3032,69 @@ const server = http.createServer(async (req, res) => {
                 }
                 else if (isAnthropicMessage) {
                   // A. 转换思考过程
-                  const clientWantsThinking = clientReq.thinking?.type === 'enabled';
-                  if (reasoning && clientWantsThinking) {
-                    if (anthropicThinkingIndex === -1) {
-                      if (activeBlockIndex !== -1) {
-                        res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: activeBlockIndex })}\n\n`);
+                  const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7-code', 'hy3-preview'].includes(targetModel);
+                  const isDefaultThinking = ['deepseek-v4-pro', 'glm-5.2'].includes(targetModel);
+                  const clientWantsThinking = 
+                    clientReq.thinking?.type === 'enabled' || 
+                    clientReq.thinking?.type === 'adaptive' ||
+                    (isThinkingModel && isDefaultThinking && clientReq.thinking?.type !== 'disabled');
+
+                  if (reasoning) {
+                    if (clientWantsThinking) {
+                      if (anthropicThinkingIndex === -1) {
+                        if (activeBlockIndex !== -1) {
+                          res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: activeBlockIndex })}\n\n`);
+                        }
+                        anthropicThinkingIndex = nextBlockIndex++;
+                        activeBlockIndex = anthropicThinkingIndex;
+                        
+                        res.write(`event: content_block_start\ndata: ${JSON.stringify({
+                          type: "content_block_start",
+                          index: anthropicThinkingIndex,
+                          content_block: { type: "thinking" }
+                        })}\n\n`);
                       }
-                      anthropicThinkingIndex = nextBlockIndex++;
-                      activeBlockIndex = anthropicThinkingIndex;
-                      
-                      res.write(`event: content_block_start\ndata: ${JSON.stringify({
-                        type: "content_block_start",
+                      res.write(`event: content_block_delta\ndata: ${JSON.stringify({
+                        type: "content_block_delta",
                         index: anthropicThinkingIndex,
-                        content_block: { type: "thinking" }
+                        delta: {
+                          type: "thinking_delta",
+                          thinking: reasoning
+                        }
+                      })}\n\n`);
+                    } else {
+                      // 如果客户端不要 thinking 块（例如旧版或 3.5 Sonnet），但模型返回了思考，我们将其合并进普通文本块输出给客户端展示
+                      if (anthropicTextIndex === -1) {
+                        if (activeBlockIndex !== -1) {
+                          res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: activeBlockIndex })}\n\n`);
+                        }
+                        anthropicTextIndex = nextBlockIndex++;
+                        activeBlockIndex = anthropicTextIndex;
+                        
+                        res.write(`event: content_block_start\ndata: ${JSON.stringify({
+                          type: "content_block_start",
+                          index: anthropicTextIndex,
+                          content_block: { type: "text", text: "" }
+                        })}\n\n`);
+                      }
+
+                      let mergedReasoningText = '';
+                      if (!sentReasoningHeader) {
+                        const modelDisplayName = targetModel.includes('glm') ? 'GLM-5.2' : (targetModel.includes('hy3') ? 'Hunyuan-3' : 'DeepSeek-R1');
+                        mergedReasoningText += `<details><summary>思考过程 (${modelDisplayName})</summary>\n`;
+                        sentReasoningHeader = true;
+                      }
+                      mergedReasoningText += reasoning;
+
+                      res.write(`event: content_block_delta\ndata: ${JSON.stringify({
+                        type: "content_block_delta",
+                        index: anthropicTextIndex,
+                        delta: {
+                          type: "text_delta",
+                          text: mergedReasoningText
+                        }
                       })}\n\n`);
                     }
-                    res.write(`event: content_block_delta\ndata: ${JSON.stringify({
-                      type: "content_block_delta",
-                      index: anthropicThinkingIndex,
-                      delta: {
-                        type: "thinking_delta",
-                        thinking: reasoning
-                      }
-                    })}\n\n`);
                   }
                   
                   // B. 转换普通文本内容
@@ -2467,12 +3122,20 @@ const server = http.createServer(async (req, res) => {
                         content_block: { type: "text", text: "" }
                       })}\n\n`);
                     }
+
+                    let mergedContentText = '';
+                    if (sentReasoningHeader && !closedReasoningHeader) {
+                      mergedContentText += '\n</details>\n\n';
+                      closedReasoningHeader = true;
+                    }
+                    mergedContentText += content;
+
                     res.write(`event: content_block_delta\ndata: ${JSON.stringify({
                       type: "content_block_delta",
                       index: anthropicTextIndex,
                       delta: {
                         type: "text_delta",
-                        text: content
+                        text: mergedContentText
                       }
                     })}\n\n`);
                   }
@@ -2565,6 +3228,18 @@ const server = http.createServer(async (req, res) => {
             }
 
             if (isAnthropicMessage) {
+              if (sentReasoningHeader && !closedReasoningHeader && anthropicTextIndex !== -1) {
+                res.write(`event: content_block_delta\ndata: ${JSON.stringify({
+                  type: "content_block_delta",
+                  index: anthropicTextIndex,
+                  delta: {
+                    type: "text_delta",
+                    text: "\n</details>\n\n"
+                  }
+                })}\n\n`);
+                closedReasoningHeader = true;
+              }
+
               if (activeBlockIndex !== -1) {
                 if (activeBlockIndex === anthropicThinkingIndex) {
                   res.write(`event: content_block_delta\ndata: ${JSON.stringify({
@@ -2586,14 +3261,18 @@ const server = http.createServer(async (req, res) => {
                 stopReason = "tool_use";
               }
 
+              const actualCacheTokens = (finalPromptTokens > 0) ? (finalCacheHitTokens || 0) : (simulatedCacheReadTokens || 0);
+              const actualInputTokens = (finalPromptTokens > 0) ? Math.max(5, finalPromptTokens - actualCacheTokens) : simulatedInputTokens;
+              const actualCacheCreation = (finalPromptTokens > 0) ? 0 : simulatedCacheCreationTokens;
+
               const messageDelta = {
                 type: "message_delta",
                 delta: { stop_reason: stopReason, stop_sequence: null },
                 usage: {
-                  input_tokens: simulatedInputTokens,
+                  input_tokens: actualInputTokens,
                   output_tokens: finalCompletionTokens || Math.ceil(accumulatedContent.length * 1.3),
-                  cache_read_input_tokens: 0,
-                  cache_creation_input_tokens: 0
+                  cache_read_input_tokens: actualCacheTokens,
+                  cache_creation_input_tokens: actualCacheCreation
                 }
               };
               res.write(`event: message_delta\ndata: ${JSON.stringify(messageDelta)}\n\n`);
@@ -2691,7 +3370,7 @@ const server = http.createServer(async (req, res) => {
 
             if (isChatCompletion) {
               const assistantMessage = { role: "assistant", content: accumulatedContent || null };
-              const shouldMergeReasoning = ['gpt-4o', 'gpt-4o-mini', 'claude-3-5-sonnet', 'claude-3-5-haiku'].includes(originalModel);
+              const shouldMergeReasoning = !['deepseek-reasoner', 'deepseek-r1', 'deepseek-v3'].some(name => originalModel.toLowerCase().includes(name));
               
               if (accumulatedReasoning) {
                 if (shouldMergeReasoning) {
@@ -2773,13 +3452,25 @@ const server = http.createServer(async (req, res) => {
             }
             else if (isAnthropicMessage) {
               const contentBlocks = [];
-              const clientWantsThinking = clientReq.thinking?.type === 'enabled';
-              if (accumulatedReasoning && clientWantsThinking) {
-                contentBlocks.push({
-                  type: "thinking",
-                  thinking: accumulatedReasoning,
-                  signature: "mock_signature_for_deepseek_reasoning_compatibility"
-                });
+              const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7-code', 'hy3-preview'].includes(targetModel);
+              const isDefaultThinking = ['deepseek-v4-pro', 'glm-5.2'].includes(targetModel);
+              const clientWantsThinking = 
+                clientReq.thinking?.type === 'enabled' || 
+                clientReq.thinking?.type === 'adaptive' ||
+                (isThinkingModel && isDefaultThinking && clientReq.thinking?.type !== 'disabled');
+
+              if (accumulatedReasoning) {
+                if (clientWantsThinking) {
+                  contentBlocks.push({
+                    type: "thinking",
+                    thinking: accumulatedReasoning,
+                    signature: "mock_signature_for_deepseek_reasoning_compatibility"
+                  });
+                } else {
+                  // 如果不要 thinking 块，合并入文本块
+                  const modelDisplayName = targetModel.includes('glm') ? 'GLM-5.2' : (targetModel.includes('hy3') ? 'Hunyuan-3' : 'DeepSeek-R1');
+                  accumulatedContent = `<details><summary>思考过程 (${modelDisplayName})</summary>\n${accumulatedReasoning}\n</details>\n\n${accumulatedContent || ''}`;
+                }
               }
               if (accumulatedContent) {
                 contentBlocks.push({
@@ -2822,10 +3513,10 @@ const server = http.createServer(async (req, res) => {
                 stop_reason: stopReason,
                 stop_sequence: null,
                 usage: { 
-                  input_tokens: simulatedInputTokens, 
+                  input_tokens: (finalPromptTokens > 0) ? Math.max(5, finalPromptTokens - (finalCacheHitTokens || 0)) : simulatedInputTokens, 
                   output_tokens: finalCompletionTokens || Math.ceil(accumulatedContent.length * 1.3),
-                  cache_read_input_tokens: 0,
-                  cache_creation_input_tokens: 0
+                  cache_read_input_tokens: (finalPromptTokens > 0) ? (finalCacheHitTokens || 0) : (simulatedCacheReadTokens || 0),
+                  cache_creation_input_tokens: (finalPromptTokens > 0) ? 0 : simulatedCacheCreationTokens
                 }
               }));
             }
@@ -2834,20 +3525,77 @@ const server = http.createServer(async (req, res) => {
         recordSuccess(Date.now() - requestStartTime);
       });
 
+      activeTencentReq = tencentReq;
+
       tencentReq.on('error', (err) => {
         console.error("[Proxy Upstream Client Error]", err);
         recordError();
-        if (!res.headersSent) {
+        
+        // 释放当前用户租约，并将故障 Key 隔离 3 分钟
+        if (requestLeaseId) {
+          console.log(`[Proxy Lease] Releasing lease [${requestLeaseId}] due to upstream error.`);
+          leaseLocks.delete(requestLeaseId);
+        }
+        if (activeApiKey) {
+          exhaustedKeys.set(activeApiKey, Date.now() + 3 * 60 * 1000);
+          console.log(`[Proxy Lease] Quarantined key ${activeApiKey.substring(0, 15)}... for 3 minutes due to error.`);
+        }
+
+        if (!res.headersSent && !clientClosed) {
           res.writeHead(500, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: { message: err.message, type: "server_error" } }));
         } else {
-          res.end();
+          try {
+            res.end();
+          } catch (e) {}
+        }
+      });
+
+      // 设置上游请求超时限制 (120秒)
+      tencentReq.setTimeout(120000);
+      tencentReq.on('timeout', () => {
+        console.warn(`[Proxy] Upstream request timed out after 120s`);
+
+        // 释放当前用户租约，并将故障 Key 隔离 5 分钟
+        if (requestLeaseId) {
+          console.log(`[Proxy Lease] Releasing lease [${requestLeaseId}] due to upstream timeout.`);
+          leaseLocks.delete(requestLeaseId);
+        }
+        if (activeApiKey) {
+          exhaustedKeys.set(activeApiKey, Date.now() + 5 * 60 * 1000);
+          console.log(`[Proxy Lease] Quarantined key ${activeApiKey.substring(0, 15)}... for 5 minutes due to timeout.`);
+        }
+
+        tencentReq.destroy();
+        if (!res.headersSent && !clientClosed) {
+          res.writeHead(504, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            error: {
+              message: "请求上游超时。中转站未在120秒内响应，请稍后重试或切换渠道。",
+              type: "gateway_timeout",
+              code: "upstream_timeout"
+            }
+          }));
         }
       });
 
       // 写入 Payload 触发上游请求
-      tencentReq.write(JSON.stringify(tencentPayload));
+      tencentReq.write(JSON.stringify(attemptPayload));
       tencentReq.end();
+      }
+
+      if (requestLeaseId === 'zzx') {
+        const delayMs = 8000; // 延迟 8 秒
+        console.log(`[Proxy] Enforcing soft-limit delay of ${delayMs}ms for user: zzx`);
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+      }
+
+      if (clientClosed) {
+        console.log(`[Proxy] Client closed connection during delay, aborting request.`);
+        return;
+      }
+
+      sendUpstream(apiKey);
 
     } catch (err) {
       console.error("[Proxy Server Fatal Error]", err);

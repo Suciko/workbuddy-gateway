@@ -79,7 +79,7 @@ def get_credits():
             rows = c.fetchall()
             conn.close()
             for channel_id, name, key, status in rows:
-                if key and key.startswith('ck_') and status == 1:
+                if key and (key.startswith('ck_') or key.startswith('buddy_sk_') or 'Xianyu-Buddy' in name) and status == 1:
                     # Filter out obsolete test accounts if we have active credentials
                     acc_name = extract_account_name(name)
                     if active_accounts and acc_name not in active_accounts:
@@ -161,6 +161,76 @@ def get_credits():
         name = source["name"]
         key = source["key"]
         try:
+            if key.startswith('buddy_sk_') or 'Xianyu-Buddy' in name:
+                # Xianyu API query logic
+                try:
+                    query_url = "http://114.132.49.199:7355/client/api/query.php"
+                    resp = requests.post(query_url, json={"buddy_key": key}, headers={"Content-Type": "application/json"}, timeout=10)
+                    if resp.status_code != 200:
+                        results.append({
+                            "channel_id": channel_id,
+                            "channel_name": name,
+                            "source": source.get("source"),
+                            "error": f"Xianyu API returned status code {resp.status_code}"
+                        })
+                        continue
+                    resp_json = resp.json()
+                    if not resp_json.get("success"):
+                        results.append({
+                            "channel_id": channel_id,
+                            "channel_name": name,
+                            "source": source.get("source"),
+                            "error": resp_json.get("message", "Unknown error")
+                        })
+                        continue
+                    
+                    data_val = resp_json.get("data", {})
+                    balance = float(data_val.get("credits_balance", 0))
+                    total = float(data_val.get("credits_total", 0))
+                    used = float(data_val.get("credits_used", 0))
+                    
+                    groups = {
+                        "basic": {"total": 0.0, "left": 0.0, "used": 0.0, "refresh_time": "无"},
+                        "gift": {"total": 0.0, "left": 0.0, "used": 0.0, "packages": []},
+                        "extra": {"total": 0.0, "left": 0.0, "used": 0.0, "packages": []}
+                    }
+                    
+                    credit_packs = data_val.get("credit_packs") or []
+                    for pack in credit_packs:
+                        pkg_total = float(pack.get("credits", 0))
+                        pkg_left = float(pack.get("remaining", 0))
+                        pkg_used = pkg_total - pkg_left
+                        expires_at = pack.get("expires_at", "")
+                        pack_name = pack.get("pack_name", "积分包")
+                        
+                        groups["extra"]["packages"].append({
+                            "name": pack_name,
+                            "total": pkg_total,
+                            "left": pkg_left,
+                            "used": pkg_used,
+                            "expire_time": expires_at
+                        })
+                        groups["extra"]["total"] += pkg_total
+                        groups["extra"]["left"] += pkg_left
+                        groups["extra"]["used"] += pkg_used
+                    
+                    results.append({
+                        "channel_id": channel_id,
+                        "channel_name": name,
+                        "source": source.get("source"),
+                        "key_masked": f"{key[:8]}...{key[-8:]}" if len(key) > 15 else key,
+                        "groups": groups
+                    })
+                    continue
+                except Exception as e:
+                    results.append({
+                        "channel_id": channel_id,
+                        "channel_name": name,
+                        "source": source.get("source"),
+                        "error": f"Failed to query Xianyu billing: {e}"
+                    })
+                    continue
+
             # If domestic JWT is prefixed with ck_ for gateway compliance, strip it before forwarding
             request_key = key
             if request_key.startswith('ck_') and request_key[3:].startswith('eyJ'):

@@ -30,7 +30,8 @@ _DEFAULT_CONFIG = {
     "CODEBUDDY_CREDS_DIR": ".codebuddy_creds",
     "CODEBUDDY_LOG_LEVEL": "INFO",
     "CODEBUDDY_MODELS": "claude-4.0,claude-3.7,gpt-5,gpt-5-mini,gpt-5-nano,o4-mini,gemini-2.5-flash,gemini-2.5-pro,auto-chat",
-    "CODEBUDDY_ROTATION_COUNT": 1
+    "CODEBUDDY_ROTATION_COUNT": 1,
+    "CODEBUDDY_PRIORITY_ROUTING": True
 }
 
 # --- Core Functions ---
@@ -154,6 +155,13 @@ def get_available_models() -> list:
 
 def get_rotation_count() -> int:
     return int(_get_config_value("CODEBUDDY_ROTATION_COUNT"))
+
+def get_priority_routing_enabled() -> bool:
+    """是否启用按套餐过期时间优先级路由 (默认开启)"""
+    val = _get_config_value("CODEBUDDY_PRIORITY_ROUTING")
+    if isinstance(val, bool):
+        return val
+    return str(val).lower() in ('true', '1', 't', 'y', 'yes')
 
 # --- Public Setter for Hot-Reload ---
 

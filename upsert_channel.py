@@ -81,7 +81,7 @@ def upsert(key, name_override=''):
         c.execute(
             'INSERT INTO channels (type, key, status, name, weight, created_time, '
             'base_url, models, "group", priority, auto_ban) '
-            'VALUES (1, ?, 1, ?, 1, ?, ?, ?, \'default\', 0, 1)',
+            'VALUES (14, ?, 1, ?, 1, ?, ?, ?, \'default\', 0, 1)',
             (key, name, now, BASE_URL, MODELS))
         cid = c.lastrowid
 
