@@ -2738,6 +2738,20 @@ const server = http.createServer(async (req, res) => {
         attemptedKeys.add(activeApiKey);
 
         const attemptPayload = JSON.parse(JSON.stringify(baseTencentPayload));
+
+        // 清理上游不支持的 OpenAI/Anthropic 特有参数，防止 400 Invalid request parameters 报错
+        delete attemptPayload.reasoning_effort;
+        delete attemptPayload.thinking;
+        delete attemptPayload.stream_options; // 部分上游网关不支持此参数
+        
+        // 兼容处理并清理 max_completion_tokens
+        if (attemptPayload.max_completion_tokens !== undefined) {
+          if (attemptPayload.max_tokens === undefined) {
+            attemptPayload.max_tokens = attemptPayload.max_completion_tokens;
+          }
+          delete attemptPayload.max_completion_tokens;
+        }
+
         let targetUrl = TENCENT_API_URL;
         let authToken = '';
 
