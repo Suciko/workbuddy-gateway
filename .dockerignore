@@ -1,0 +1,26 @@
+# Ignore Python virtual environments and caches
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Ignore database files
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+
+# Ignore large log files
+logs/
+*.log
+
+# Ignore user credentials and session backups
+.codebuddy_creds/
+accounts/
+.claude/
+.git/
+
+# Ignore local Node modules
+node_modules/
