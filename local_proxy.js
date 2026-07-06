@@ -40,6 +40,23 @@ try {
   console.error('[Proxy Settings] Failed to load settings:', e.message);
 }
 
+// 日志大小控制写入辅助函数：防止日志无休止膨胀导致服务器磁盘空间爆满。
+// 当日志文件大于 15 MB 时，自动截断清空为新起点，始终将日志总体积限制在极小范围内，兼顾调试需求与磁盘安全。
+function appendToLogFile(filePath, content) {
+  try {
+    const maxSizeBytes = 15 * 1024 * 1024; // 15 MB
+    if (fs.existsSync(filePath)) {
+      const stats = fs.statSync(filePath);
+      if (stats.size > maxSizeBytes) {
+        fs.writeFileSync(filePath, '--- LOG TRUNCATED DUE TO SIZE LIMIT ---\n', 'utf8');
+      }
+    }
+    fs.appendFileSync(filePath, content, 'utf8');
+  } catch (e) {
+    console.error('Failed to append to log file:', e);
+  }
+}
+
 // ============================================
 // 租约锁 (Lease Lock) 动态密钥路由分流机制
 // ============================================
@@ -2313,10 +2330,9 @@ const server = http.createServer(async (req, res) => {
       try {
         const logDir = path.join(__dirname, 'logs');
         if (!fs.existsSync(logDir)) fs.mkdirSync(logDir);
-        fs.appendFileSync(
+        appendToLogFile(
           path.join(logDir, 'xianyu_debug.log'),
-          `=== INCOMING PAYLOAD ===\nHeaders: ${JSON.stringify(req.headers, null, 2)}\nPayload: ${JSON.stringify(clientReq, null, 2)}\n========================\n\n`,
-          'utf8'
+          `=== INCOMING PAYLOAD ===\nHeaders: ${JSON.stringify(req.headers, null, 2)}\nPayload: ${JSON.stringify(clientReq, null, 2)}\n========================\n\n`
         );
       } catch (e) {
         console.error('Failed to log incoming request:', e);
@@ -2721,10 +2737,9 @@ const server = http.createServer(async (req, res) => {
       try {
         const logDir = path.join(__dirname, 'logs');
         if (!fs.existsSync(logDir)) fs.mkdirSync(logDir);
-        fs.appendFileSync(
+        appendToLogFile(
           path.join(logDir, 'incoming_chat.log'),
-          `=== OUTGOING SANITIZED PAYLOAD ===\n${JSON.stringify(tencentPayload, null, 2)}\n==================================\n\n`,
-          'utf8'
+          `=== OUTGOING SANITIZED PAYLOAD ===\n${JSON.stringify(tencentPayload, null, 2)}\n==================================\n\n`
         );
       } catch (e) {
         console.error('Failed to log outgoing request:', e);
