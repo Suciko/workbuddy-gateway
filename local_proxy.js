@@ -2755,7 +2755,10 @@ const server = http.createServer(async (req, res) => {
         const attemptPayload = JSON.parse(JSON.stringify(baseTencentPayload));
 
         // 清理上游不支持的 OpenAI/Anthropic 特有参数，防止 400 Invalid request parameters 报错
-        delete attemptPayload.reasoning_effort;
+        const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7-code', 'hy3-preview'].includes(targetModel);
+        if (!isThinkingModel) {
+          delete attemptPayload.reasoning_effort;
+        }
         delete attemptPayload.thinking;
         delete attemptPayload.stream_options; // 部分上游网关不支持此参数
         
