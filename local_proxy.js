@@ -2474,8 +2474,23 @@ const server = http.createServer(async (req, res) => {
           // 计算总输入 Token 数
           const totalInputTokens = estimateTokens(systemText) + messagesTextList.reduce((sum, text) => sum + estimateTokens(text), 0) + 120;
 
-          // 获取上一次请求的会话 prompt 信息
-          const cacheKey = `${apiKey}_${originalModel || 'default'}`;
+          // 提取会话 ID 隔离缓存（针对 Claude Code 等支持元数据的客户端）
+          let sessionId = '';
+          if (clientReq && clientReq.metadata) {
+            if (clientReq.metadata.session_id) {
+              sessionId = clientReq.metadata.session_id;
+            } else if (typeof clientReq.metadata.user_id === 'string') {
+              try {
+                const userIdObj = JSON.parse(clientReq.metadata.user_id);
+                if (userIdObj && userIdObj.session_id) {
+                  sessionId = userIdObj.session_id;
+                }
+              } catch (e) {}
+            }
+          }
+
+          // 获取上一次请求的会话 prompt 信息，引入 sessionId 防止多会话/并发请求覆盖干扰
+          const cacheKey = `${apiKey}_${originalModel || 'default'}${sessionId ? '_' + sessionId : ''}`;
           const prevRequest = sessionCacheTracker.get(cacheKey);
 
           let systemMatches = false;
