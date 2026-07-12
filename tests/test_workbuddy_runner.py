@@ -140,3 +140,53 @@ def test_importer_writes_channel_only_when_quota_is_positive(tmp_path):
     assert result["status"] == "imported"
     assert calls[0] == ("ck_raw", "Tencent-CodeBuddy-1-Virtual")
     assert calls[-2:] == ["upload", "restart"]
+
+
+def test_importer_checks_raw_token_quota_before_creating_a_channel(tmp_path):
+    calls = []
+    importer = AccountImporter(
+        workspace=tmp_path,
+        channel_writer=lambda *_args: calls.append("channel"),
+        credit_lookup=lambda token: calls.append(("quota", token)) or 0,
+        uploader=lambda *_args: calls.append("upload"),
+        restart=lambda: calls.append("restart"),
+    )
+    source = tmp_path / "current" / "workbuddy-desktop.info"
+    source.parent.mkdir(parents=True)
+    source.write_text('{"account":{"uid":"new"}}', encoding="utf-8")
+    importer.auth_info_path = source
+
+    result = importer.accept_current_account({"account": {"uid": "new"}, "auth": {"accessToken": "raw"}})
+
+    assert result["status"] == "quota_empty"
+    assert calls == [("quota", "raw")]
+    assert not (tmp_path / "accounts").exists()
+
+
+def test_importer_backs_up_workbuddy_state_after_quota_passes(tmp_path):
+    state = tmp_path / "state"
+    (state / "local_storage").mkdir(parents=True)
+    (state / "sessions").mkdir()
+    (state / "local_storage" / "value.txt").write_text("local", encoding="utf-8")
+    (state / "sessions" / "session.txt").write_text("session", encoding="utf-8")
+    for name in ("workbuddy.db", "settings.json", "user-state.json"):
+        (state / name).write_text(name, encoding="utf-8")
+    auth = state / "auth.info"
+    auth.write_text('{"account":{"uid":"new"}}', encoding="utf-8")
+    importer = AccountImporter(
+        workspace=tmp_path / "workspace",
+        channel_writer=lambda *_args: {"ok": True},
+        credit_lookup=lambda _token: 1,
+        uploader=lambda *_args: None,
+        restart=lambda: None,
+    )
+    importer.auth_info_path = auth
+    importer.state_root = state
+
+    importer.accept_current_account({"account": {"uid": "new"}, "auth": {"accessToken": "raw"}})
+
+    backup = tmp_path / "workspace" / "accounts" / "account_1-Virtual"
+    assert (backup / "workbuddy-desktop.info").exists()
+    assert (backup / "local_storage" / "value.txt").read_text(encoding="utf-8") == "local"
+    assert (backup / "sessions" / "session.txt").read_text(encoding="utf-8") == "session"
+    assert (backup / "workbuddy.db").exists()
