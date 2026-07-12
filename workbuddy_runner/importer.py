@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import shutil
 from pathlib import Path
 
 
@@ -13,6 +15,7 @@ class AccountImporter:
         self.credit_lookup = credit_lookup
         self.uploader = uploader
         self.restart = restart
+        self.auth_info_path = Path.home() / "AppData" / "Local" / "CodeBuddyExtension" / "Data" / "Public" / "auth" / "workbuddy-desktop.info"
 
     def known_uids(self) -> set[str]:
         accounts = self.workspace / "accounts"
@@ -32,4 +35,29 @@ class AccountImporter:
             return {"status": "import_error", "detail": "缺少账号 UID"}
         if uid in self.known_uids():
             return {"status": "already_imported"}
-        return {"status": "import_error", "detail": "账号备份尚未完成"}
+        access_token = str(info.get("auth", {}).get("accessToken") or "")
+        if not access_token:
+            return {"status": "import_error", "detail": "缺少访问令牌"}
+        account_name = self._allocate_account_name()
+        target = self.workspace / "accounts" / account_name
+        target.mkdir(parents=True)
+        shutil.copy2(self.auth_info_path, target / "workbuddy-desktop.info")
+        channel_name = "Tencent-CodeBuddy-" + account_name.removeprefix("account_")
+        channel = self.channel_writer("ck_" + access_token, channel_name)
+        if not channel or not channel.get("ok"):
+            return {"status": "import_error", "detail": "渠道创建失败"}
+        if self.credit_lookup(channel_name) <= 0:
+            return {"status": "quota_empty"}
+        self.uploader(info, account_name)
+        self.restart()
+        return {"status": "imported", "channel_name": channel_name}
+
+    def _allocate_account_name(self) -> str:
+        max_index = 0
+        accounts = self.workspace / "accounts"
+        if accounts.exists():
+            for path in accounts.iterdir():
+                match = re.fullmatch(r"account_(\d+)(?:-Virtual)?", path.name)
+                if match:
+                    max_index = max(max_index, int(match.group(1)))
+        return f"account_{max_index + 1}-Virtual"

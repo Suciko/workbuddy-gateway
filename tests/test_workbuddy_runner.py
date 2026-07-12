@@ -95,3 +95,24 @@ def test_importer_rejects_existing_uid_without_writing_channel(tmp_path):
 
     assert result["status"] == "already_imported"
     assert calls == []
+
+
+def test_importer_writes_channel_only_when_quota_is_positive(tmp_path):
+    calls = []
+    importer = AccountImporter(
+        workspace=tmp_path,
+        channel_writer=lambda key, name: calls.append((key, name)) or {"ok": True, "name": name},
+        credit_lookup=lambda _name: 100,
+        uploader=lambda _info, _name: calls.append("upload"),
+        restart=lambda: calls.append("restart"),
+    )
+    source = tmp_path / "current" / "workbuddy-desktop.info"
+    source.parent.mkdir(parents=True)
+    source.write_text('{"account":{"uid":"new"}}', encoding="utf-8")
+    importer.auth_info_path = source
+
+    result = importer.accept_current_account({"account": {"uid": "new"}, "auth": {"accessToken": "raw"}})
+
+    assert result["status"] == "imported"
+    assert calls[0] == ("ck_raw", "Tencent-CodeBuddy-1-Virtual")
+    assert calls[-2:] == ["upload", "restart"]
