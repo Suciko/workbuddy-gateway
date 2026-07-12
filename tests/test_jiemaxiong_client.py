@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 
+import pytest
+
 from workbuddy_runner.jiemaxiong import JiemaxiongClient
 
 
@@ -67,18 +69,23 @@ def test_sms_timeout_returns_none_and_block_posts_lease():
     assert session.calls[-1].json == {"id": "wb", "phone": "16750839795"}
 
 
-def test_client_uses_selected_receiver_channel():
+def test_client_uses_only_the_supported_receiver_channel():
     session = FakeSession([
         {"code": 200, "msg": "ok"},
         {"code": 0, "data": {"auth": "provider-token"}},
         {"code": 0, "data": {"itemlist": [{"item_id": "wb", "item_name": "腾讯科技"}]}},
         {"code": 0, "data": {"comid": "lease", "phone": "16750839795"}},
     ])
-    client = JiemaxiongClient("card-key", session=session, sleep=lambda _: None, card_type=0)
+    client = JiemaxiongClient("card-key", session=session, sleep=lambda _: None)
 
     client.acquire_phone(client.find_workbuddy_project())
 
-    assert "cardType=0" in session.calls[-1].url
+    assert "cardType=2" in session.calls[-1].url
+
+
+def test_client_rejects_channel_selection():
+    with pytest.raises(TypeError):
+        JiemaxiongClient("card-key", card_type=0)
 
 
 def test_client_defaults_to_a_sixty_second_sms_window():

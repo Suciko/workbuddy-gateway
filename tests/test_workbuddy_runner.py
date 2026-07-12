@@ -6,6 +6,8 @@ from workbuddy_runner.importer import AccountImporter
 class Provider:
     def __init__(self, sms=None):
         self.sms = sms
+        self.card_type = 2
+        self.max_polls = 30
         self.blocked = False
         self.released = False
 
@@ -53,6 +55,14 @@ class Importer:
         return {"status": "imported"}
 
 
+class Stats:
+    def __init__(self):
+        self.events = []
+
+    def record(self, **event):
+        self.events.append(event)
+
+
 def test_no_sms_blocks_and_never_imports():
     provider = Provider(sms=None)
     importer = Importer()
@@ -63,6 +73,20 @@ def test_no_sms_blocks_and_never_imports():
     assert provider.blocked is True
     assert provider.released is True
     assert importer.called is False
+
+
+def test_no_sms_is_recorded_with_fixed_channel_and_sixty_second_wait():
+    provider = Provider(sms=None)
+    stats = Stats()
+
+    SingleAccountRunner(provider, Driver(), Inspector(), Importer(), stats=stats).run()
+
+    assert stats.events == [{
+        "channel": 2,
+        "phone": "16750839795",
+        "code": "no_sms",
+        "waited_seconds": 60,
+    }]
 
 
 def test_sms_success_imports_after_account_is_detected():
@@ -116,4 +140,3 @@ def test_importer_writes_channel_only_when_quota_is_positive(tmp_path):
     assert result["status"] == "imported"
     assert calls[0] == ("ck_raw", "Tencent-CodeBuddy-1-Virtual")
     assert calls[-2:] == ["upload", "restart"]
-

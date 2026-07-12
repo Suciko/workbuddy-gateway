@@ -42,13 +42,12 @@ class JiemaxiongClient:
         session=None,
         sleep: Callable[[float], None] = time.sleep,
         max_polls: int = 30,
-        card_type: int = CARD_TYPE,
     ):
         self.card_key = card_key.strip()
         self.session = session or requests.Session()
         self.sleep = sleep
         self.max_polls = max_polls
-        self.card_type = card_type
+        self.card_type = CARD_TYPE
         self.base_url = ""
         self.token = ""
 

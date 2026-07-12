@@ -6,12 +6,13 @@ from .models import FailureCode, RunResult, RunStage
 
 
 class SingleAccountRunner:
-    def __init__(self, provider, driver, inspector, importer, on_stage=None):
+    def __init__(self, provider, driver, inspector, importer, on_stage=None, stats=None):
         self.provider = provider
         self.driver = driver
         self.inspector = inspector
         self.importer = importer
         self.on_stage = on_stage or (lambda _stage, _detail="": None)
+        self.stats = stats
 
     def run(self) -> RunResult:
         lease = None
@@ -24,7 +25,7 @@ class SingleAccountRunner:
             sms = self.provider.wait_for_sms(lease)
             if not sms or not sms.get("sms"):
                 self.provider.block(lease)
-                return RunResult.failed(FailureCode.NO_SMS, lease.phone)
+                return self._failed(FailureCode.NO_SMS, lease.phone)
             self.on_stage(RunStage.SUBMITTING_SMS)
             self.driver.submit_sms(str(sms["sms"]))
             self.driver.confirm_final_step()
@@ -34,18 +35,36 @@ class SingleAccountRunner:
             imported = self.importer.accept_current_account(account)
             status = imported.get("status") if isinstance(imported, dict) else getattr(imported, "status", "")
             if status == "already_imported":
-                return RunResult.failed(FailureCode.ALREADY_IMPORTED, lease.phone)
+                return self._failed(FailureCode.ALREADY_IMPORTED, lease.phone)
             if status == "quota_empty":
-                return RunResult.failed(FailureCode.QUOTA_EMPTY, lease.phone)
+                return self._failed(FailureCode.QUOTA_EMPTY, lease.phone)
             if status != "imported":
-                return RunResult.failed(FailureCode.IMPORT_ERROR, lease.phone)
+                return self._failed(FailureCode.IMPORT_ERROR, lease.phone)
             self.on_stage(RunStage.COMPLETE)
             return RunResult(stage=RunStage.COMPLETE, phone=lease.phone)
         except Exception as exc:
-            return RunResult.failed(FailureCode.PROVIDER_ERROR, lease.phone if lease else None, str(exc))
+            return self._failed(FailureCode.PROVIDER_ERROR, lease.phone if lease else None, str(exc))
         finally:
             if lease is not None:
                 try:
                     self.provider.release(lease)
                 except Exception:
                     pass
+
+    def _failed(self, code: FailureCode, phone=None, detail: str = "") -> RunResult:
+        if self.stats is not None and phone:
+            try:
+                self.stats.record(
+                    channel=getattr(self.provider, "card_type", 2),
+                    phone=phone,
+                    code=code.value,
+                    waited_seconds=self._waited_seconds(code),
+                )
+            except Exception:
+                pass
+        return RunResult.failed(code, phone, detail)
+
+    def _waited_seconds(self, code: FailureCode) -> int:
+        if code is FailureCode.NO_SMS:
+            return getattr(self.provider, "max_polls", 30) * 2
+        return 0
