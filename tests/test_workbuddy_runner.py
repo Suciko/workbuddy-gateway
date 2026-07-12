@@ -1,0 +1,89 @@
+from workbuddy_runner.models import FailureCode, PhoneLease
+from workbuddy_runner.runner import SingleAccountRunner
+from workbuddy_runner.importer import AccountImporter
+
+
+class Provider:
+    def __init__(self, sms=None):
+        self.sms = sms
+        self.blocked = False
+        self.released = False
+
+    def find_workbuddy_project(self):
+        return object()
+
+    def acquire_phone(self, _project):
+        return PhoneLease("lease", "project", "16750839795")
+
+    def wait_for_sms(self, _lease):
+        return self.sms
+
+    def block(self, _lease):
+        self.blocked = True
+
+    def release(self, _lease):
+        self.released = True
+
+
+class Driver:
+    def request_sms(self, _phone):
+        pass
+
+    def submit_sms(self, _code):
+        pass
+
+
+class Inspector:
+    def wait_for_new_account(self):
+        return {"account": {"uid": "new"}}
+
+
+class Importer:
+    def __init__(self):
+        self.called = False
+
+    def accept_current_account(self, _account):
+        self.called = True
+        return {"status": "imported"}
+
+
+def test_no_sms_blocks_and_never_imports():
+    provider = Provider(sms=None)
+    importer = Importer()
+
+    result = SingleAccountRunner(provider, Driver(), Inspector(), importer).run()
+
+    assert result.failure is FailureCode.NO_SMS
+    assert provider.blocked is True
+    assert provider.released is True
+    assert importer.called is False
+
+
+def test_sms_success_imports_after_account_is_detected():
+    provider = Provider(sms={"sms": "123456"})
+    importer = Importer()
+
+    result = SingleAccountRunner(provider, Driver(), Inspector(), importer).run()
+
+    assert result.failure is None
+    assert importer.called is True
+
+
+def test_importer_rejects_existing_uid_without_writing_channel(tmp_path):
+    calls = []
+    importer = AccountImporter(
+        workspace=tmp_path,
+        channel_writer=lambda *_args: calls.append("channel"),
+        credit_lookup=lambda _name: 100,
+        uploader=lambda *_args: calls.append("upload"),
+        restart=lambda: calls.append("restart"),
+    )
+    (tmp_path / "accounts" / "account_1-Virtual").mkdir(parents=True)
+    (tmp_path / "accounts" / "account_1-Virtual" / "workbuddy-desktop.info").write_text(
+        '{"account":{"uid":"existing"}}', encoding="utf-8"
+    )
+
+    result = importer.accept_current_account({"account": {"uid": "existing"}, "auth": {"accessToken": "raw"}})
+
+    assert result["status"] == "already_imported"
+    assert calls == []
