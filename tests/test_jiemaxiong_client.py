@@ -79,3 +79,9 @@ def test_client_uses_selected_receiver_channel():
     client.acquire_phone(client.find_workbuddy_project())
 
     assert "cardType=0" in session.calls[-1].url
+
+
+def test_client_defaults_to_a_sixty_second_sms_window():
+    client = JiemaxiongClient("card-key", session=FakeSession([]), sleep=lambda _: None)
+
+    assert client.max_polls == 30

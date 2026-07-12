@@ -41,7 +41,7 @@ class JiemaxiongClient:
         card_key: str,
         session=None,
         sleep: Callable[[float], None] = time.sleep,
-        max_polls: int = 90,
+        max_polls: int = 30,
         card_type: int = CARD_TYPE,
     ):
         self.card_key = card_key.strip()

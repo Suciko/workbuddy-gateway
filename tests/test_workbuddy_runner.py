@@ -116,3 +116,4 @@ def test_importer_writes_channel_only_when_quota_is_positive(tmp_path):
     assert result["status"] == "imported"
     assert calls[0] == ("ck_raw", "Tencent-CodeBuddy-1-Virtual")
     assert calls[-2:] == ["upload", "restart"]
+
