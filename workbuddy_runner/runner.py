@@ -27,6 +27,7 @@ class SingleAccountRunner:
                 return RunResult.failed(FailureCode.NO_SMS, lease.phone)
             self.on_stage(RunStage.SUBMITTING_SMS)
             self.driver.submit_sms(str(sms["sms"]))
+            self.driver.confirm_final_step()
             self.on_stage(RunStage.VERIFYING_ACCOUNT)
             account = self.inspector.wait_for_new_account()
             self.on_stage(RunStage.IMPORTING)

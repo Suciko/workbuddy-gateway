@@ -26,11 +26,17 @@ class Provider:
 
 
 class Driver:
+    def __init__(self):
+        self.confirmed = False
+
     def request_sms(self, _phone):
         pass
 
     def submit_sms(self, _code):
         pass
+
+    def confirm_final_step(self):
+        self.confirmed = True
 
 
 class Inspector:
@@ -62,10 +68,12 @@ def test_no_sms_blocks_and_never_imports():
 def test_sms_success_imports_after_account_is_detected():
     provider = Provider(sms={"sms": "123456"})
     importer = Importer()
+    driver = Driver()
 
-    result = SingleAccountRunner(provider, Driver(), Inspector(), importer).run()
+    result = SingleAccountRunner(provider, driver, Inspector(), importer).run()
 
     assert result.failure is None
+    assert driver.confirmed is True
     assert importer.called is True
 
 
