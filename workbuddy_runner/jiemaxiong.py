@@ -36,11 +36,19 @@ class Project:
 class JiemaxiongClient:
     lease_type = PhoneLease
 
-    def __init__(self, card_key: str, session=None, sleep: Callable[[float], None] = time.sleep, max_polls: int = 90):
+    def __init__(
+        self,
+        card_key: str,
+        session=None,
+        sleep: Callable[[float], None] = time.sleep,
+        max_polls: int = 90,
+        card_type: int = CARD_TYPE,
+    ):
         self.card_key = card_key.strip()
         self.session = session or requests.Session()
         self.sleep = sleep
         self.max_polls = max_polls
+        self.card_type = card_type
         self.base_url = ""
         self.token = ""
 
@@ -65,7 +73,7 @@ class JiemaxiongClient:
 
     def find_workbuddy_project(self) -> Project:
         self._ensure_authenticated()
-        result = self._post(f"api/serach?cardType={CARD_TYPE}", {"key": "腾讯科技"})
+        result = self._post(f"api/serach?cardType={self.card_type}", {"key": "腾讯科技"})
         self._ensure_success(result)
         items = (result.get("data") or {}).get("itemlist") or []
         for item in items:
@@ -77,7 +85,7 @@ class JiemaxiongClient:
     def acquire_phone(self, project: Project) -> PhoneLease:
         self._ensure_authenticated()
         result = self._post(
-            f"api/getPhone?cardType={CARD_TYPE}",
+            f"api/getPhone?cardType={self.card_type}",
             {"id": project.project_id, "name": project.name, "type": 2, "phone": "", "pre": "", "igblack": False},
         )
         self._ensure_success(result)
@@ -91,7 +99,7 @@ class JiemaxiongClient:
         self._ensure_authenticated()
         for _ in range(self.max_polls):
             result = self._post(
-                f"api/getSms?cardType={CARD_TYPE}",
+                f"api/getSms?cardType={self.card_type}",
                 {"comid": lease.comid, "id": lease.project_id, "phone": lease.phone},
             )
             self._ensure_success(result)
