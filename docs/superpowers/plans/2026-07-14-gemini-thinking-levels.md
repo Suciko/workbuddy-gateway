@@ -11,8 +11,8 @@
 ## Global Constraints
 
 - High models, `gemini-pro-agent`, `gemini-3-flash-agent`, and unqualified `gemini-3-flash` use `thinkingLevel: "high"`.
-- Medium models use `thinkingLevel: "medium"`.
-- Low and extra-low models use `thinkingLevel: "low"`.
+- The internal `gemini-3.5-flash-low` model used by the public Medium tier uses `thinkingLevel: "medium"`.
+- The internal `gemini-3.5-flash-extra-low` model used by the public Low tier uses `thinkingLevel: "low"`.
 - Every Gemini 3 thinking configuration includes `includeThoughts: true` and omits `thinkingBudget`.
 - Gemini 2.5 keeps budget-based thinking behavior.
 - Claude thinking behavior remains unchanged.
@@ -32,7 +32,7 @@
 
 - [ ] **Step 1: Write failing resolver tests**
 
-Create table-driven tests asserting the required levels for `gemini-pro-agent`, `gemini-3-flash-agent`, `gemini-3.1-pro-high`, `gemini-3.1-pro-low`, `gemini-3.5-flash-high`, `gemini-3.5-flash-medium`, `gemini-3.5-flash-low`, `gemini-3.5-flash-extra-low`, and `gemini-3-flash`. Assert `null` for Gemini 2.5 and non-Gemini models.
+Create table-driven tests asserting the required levels for `gemini-pro-agent`, `gemini-3-flash-agent`, `gemini-3.1-pro-high`, `gemini-3.1-pro-low`, `gemini-3.5-flash-high`, `gemini-3.5-flash-medium`, `gemini-3.5-flash-low` (the deployed internal Medium tier), `gemini-3.5-flash-extra-low`, and `gemini-3-flash`. Assert `null` for Gemini 2.5 and non-Gemini models.
 
 - [ ] **Step 2: Run tests and verify RED**
 

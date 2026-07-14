@@ -19,14 +19,18 @@ parts and Claude Code has nothing to render as thinking output.
 Add one model-level resolver that returns the Gemini thinking level used by the
 request converter. Matching is case-insensitive and follows these rules:
 
-| Internal or public model identifier | Thinking level |
-| --- | --- |
-| `gemini-pro-agent` | `high` |
-| `gemini-3-flash-agent` | `high` |
-| Gemini 3+ identifier ending in `-high` | `high` |
-| Gemini 3+ identifier ending in `-medium` | `medium` |
-| Gemini 3+ identifier ending in `-low` or `-extra-low` | `low` |
-| `gemini-3-flash` without a tier suffix | `high` |
+| Public tier | AntiGravity internal identifier | Thinking level |
+| --- | --- | --- |
+| Gemini 3.1 Pro High | `gemini-pro-agent` | `high` |
+| Gemini 3.1 Pro Low | `gemini-3.1-pro-low` | `low` |
+| Gemini 3.5 Flash High | `gemini-3-flash-agent` | `high` |
+| Gemini 3.5 Flash Medium | `gemini-3.5-flash-low` | `medium` |
+| Gemini 3.5 Flash Low | `gemini-3.5-flash-extra-low` | `low` |
+| Gemini 3 Flash | `gemini-3-flash` | `high` |
+
+The apparently mismatched Medium identifier is intentional: AntiGravity names
+that internal upstream tier `gemini-3.5-flash-low`, while New API maps the
+public Low tier to `gemini-3.5-flash-extra-low`.
 
 For these Gemini models, the converted Google generation configuration must
 contain:
