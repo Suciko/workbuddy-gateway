@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 
 const {
   isQuotaExhaustionResponse,
+  isAuthenticationFailureResponse,
+  releaseLeasesForKey,
   resolveQuotaExhaustion,
 } = require('../quota_failover');
 
@@ -27,6 +29,28 @@ test('does not rotate on an ordinary 429', () => {
 
 test('does not rotate on a quota-looking non-429 response', () => {
   assert.equal(isQuotaExhaustionResponse(403, '额度已用尽'), false);
+});
+
+test('recognizes explicit inactive and revoked credentials', () => {
+  assert.equal(isAuthenticationFailureResponse(401, '{"message":"inactive"}'), true);
+  assert.equal(isAuthenticationFailureResponse(403, '{"error":{"message":"token revoked"}}'), true);
+});
+
+test('does not quarantine generic authorization responses', () => {
+  assert.equal(isAuthenticationFailureResponse(401, '{"message":"bad request"}'), false);
+  assert.equal(isAuthenticationFailureResponse(403, '{"message":"content blocked"}'), false);
+});
+
+test('releases every lease using a confirmed invalid credential', () => {
+  const leaseLocks = new Map([
+    ['sakura', { key: 'ck_bad', expiresAt: 99_999 }],
+    ['other-user', { key: 'ck_bad', expiresAt: 99_999 }],
+    ['healthy-user', { key: 'ck_good', expiresAt: 99_999 }],
+  ]);
+  releaseLeasesForKey(leaseLocks, 'ck_bad');
+  assert.equal(leaseLocks.has('sakura'), false);
+  assert.equal(leaseLocks.has('other-user'), false);
+  assert.equal(leaseLocks.get('healthy-user').key, 'ck_good');
 });
 
 test('clears every bad lease and chooses the highest eligible channel', () => {

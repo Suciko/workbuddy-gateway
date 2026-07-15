@@ -4,12 +4,10 @@ const QUOTA_MESSAGE_PATTERN =
   /额度(?:已)?用尽|额度不足|quota\s*(?:is\s*)?(?:exhausted|used\s*up)|credits?\s*(?:are\s*)?(?:exhausted|used\s*up)/i;
 const DEFAULT_QUARANTINE_MS = 5 * 60 * 1000;
 const DEFAULT_LEASE_MS = 10 * 60 * 1000;
+const AUTH_FAILURE_PATTERN = /\b(inactive|expired|revoked|invalid\s*(?:credential|token|api\s*key)|token\s*invalid)\b/i;
 
 function isQuotaExhaustionResponse(statusCode, errorText) {
   const codeNum = Number(statusCode);
-  // 429 (rate limits), 401 (unauthorized), 403 (forbidden) are all failures requiring failover
-  if (codeNum === 429 || codeNum === 401 || codeNum === 403) return true;
-
   const text = String(errorText || '');
   try {
     const parsed = JSON.parse(text);
@@ -19,7 +17,10 @@ function isQuotaExhaustionResponse(statusCode, errorText) {
     // Some upstreams return plain text instead of JSON.
   }
 
-  return QUOTA_MESSAGE_PATTERN.test(text);
+  // A transport-level 429/401/403 does not identify the cause. Only rotate a
+  // credential when the provider explicitly reports exhausted quota; ordinary
+  // rate limits must remain on the current key and be handled by the caller.
+  return codeNum === 429 && QUOTA_MESSAGE_PATTERN.test(text);
 }
 
 function isLeasedToOther(leaseLocks, key, leaseId, now) {
@@ -32,6 +33,17 @@ function isLeasedToOther(leaseLocks, key, leaseId, now) {
   }
 
   return false;
+}
+
+function isAuthenticationFailureResponse(statusCode, errorText) {
+  const codeNum = Number(statusCode);
+  return (codeNum === 401 || codeNum === 403) && AUTH_FAILURE_PATTERN.test(String(errorText || ''));
+}
+
+function releaseLeasesForKey(leaseLocks, key) {
+  for (const [id, lease] of leaseLocks.entries()) {
+    if (lease.key === key) leaseLocks.delete(id);
+  }
 }
 
 function resolveQuotaExhaustion({
@@ -48,13 +60,13 @@ function resolveQuotaExhaustion({
   leaseMs = DEFAULT_LEASE_MS,
   isLocalUser = false,
 }) {
-  if (!isQuotaExhaustionResponse(statusCode, errorText)) {
+  const isQuota = isQuotaExhaustionResponse(statusCode, errorText);
+
+  if (!isQuota) {
     return { retry: false };
   }
 
-  for (const [id, lease] of leaseLocks.entries()) {
-    if (lease.key === currentKey) leaseLocks.delete(id);
-  }
+  releaseLeasesForKey(leaseLocks, currentKey);
   exhaustedKeys.set(currentKey, now + quarantineMs);
 
   const candidates = [...channels]
@@ -99,5 +111,7 @@ function resolveQuotaExhaustion({
 
 module.exports = {
   isQuotaExhaustionResponse,
+  isAuthenticationFailureResponse,
+  releaseLeasesForKey,
   resolveQuotaExhaustion,
 };
