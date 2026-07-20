@@ -2,6 +2,7 @@
 accounts/
 .codebuddy_creds/
 keys.json*
+antigravity-proxy/accounts.json
 
 # --- 数据库 ---
 *.db
@@ -32,6 +33,9 @@ scratch/
 backup_nodejs/
 *.tar.gz
 
+# --- Antigravity Proxy ---
+antigravity-proxy/node_modules/
+
 # --- IDE / 编辑器 ---
 .vscode/
 .idea/
@@ -57,3 +61,24 @@ backup_nodejs/
 # (保留 Dockerfile 和 docker-compose.yml)
 # 本地构建产物不要提交
 docker-compose.override.yml
+
+# --- Local AntiGravity runtime state ---
+antigravity-data/
+antigravity-home/
+
+# --- Local status, diagnostics, and experiments ---
+remote_status.json
+diag_*.png
+diag_*.py
+scratch_*
+leak_remote*.py
+browser_script.txt
+template_claim.png
+
+# --- Local binary/runtime bundles and private handoff notes ---
+*.exe
+PRIVATE_PACKAGE_README.txt
+AI_INSTRUCTIONS.md
+Gemini_*交接给AI.md
+Gemini_SSH隧道登录_交接给AI.md
+合作者对AI说的话.txt

@@ -24,3 +24,25 @@ accounts/
 
 # Ignore local Node modules
 node_modules/
+
+# Ignore AntiGravity persistent state
+antigravity-data/
+antigravity-home/
+antigravity-proxy/accounts.json
+
+# Ignore local status, diagnostics, and experiments
+remote_status.json
+diag_*.png
+diag_*.py
+scratch_*
+leak_remote*.py
+browser_script.txt
+template_claim.png
+
+# Ignore local binary/runtime bundles and private handoff notes
+*.exe
+PRIVATE_PACKAGE_README.txt
+AI_INSTRUCTIONS.md
+Gemini_*交接给AI.md
+Gemini_SSH隧道登录_交接给AI.md
+合作者对AI说的话.txt
