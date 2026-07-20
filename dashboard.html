@@ -1533,6 +1533,24 @@
                     <div id="key-result" style="font-size:11px; margin-top:6px; min-height:14px;"></div>
                 </div>
             </div>
+            <!-- 本机专属路由设置 -->
+            <div style="padding: 12px 16px; background: rgba(255, 255, 255, 0.02); border-top: 1px solid var(--border-color); display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; border-bottom-left-radius: 12px; border-bottom-right-radius: 12px;">
+                <div style="display: flex; align-items: center; gap: 8px;">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="var(--text-secondary)" stroke-width="2">
+                        <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+                        <line x1="8" y1="21" x2="16" y2="21"></line>
+                        <line x1="12" y1="17" x2="12" y2="21"></line>
+                    </svg>
+                    <span style="font-size: 13px; font-weight: 500; color: var(--text-primary);">本机专属设置</span>
+                    <span style="font-size: 11px; color: var(--text-secondary);">(仅对当前用户的本机 Sakura 机器生效)</span>
+                </div>
+                <div style="display: flex; align-items: center; gap: 8px;">
+                    <label style="display: inline-flex; align-items: center; cursor: pointer; gap: 8px; font-size: 12px; color: var(--text-primary); user-select: none;">
+                        <input type="checkbox" id="chk-bypass-xianyu" onchange="toggleBypassXianyu(this.checked)" style="width: 16px; height: 16px; cursor: pointer; accent-color: var(--accent-color, #3b82f6);" />
+                        本机强制禁用闲鱼渠道 (Bypass Xianyu for Local Machine)
+                    </label>
+                </div>
+            </div>
         </div>
 
         <!-- Check-in Health Card -->
@@ -2175,12 +2193,47 @@
             loadStats();
             loadCheckinHistory();
             loadScheduleStatus();
+            loadSettings();
 
             // Auto-refresh stats every 30 seconds
             setInterval(loadStats, 30000);
             // Auto-refresh credits every 60 seconds
             setInterval(loadCredits, 60000);
         });
+
+        // 获取/更新代理设置 (本机强制禁用闲鱼)
+        async function loadSettings() {
+            try {
+                const resp = await fetch('/api/checkin/settings');
+                if (resp.ok) {
+                    const settings = await resp.json();
+                    const chk = document.getElementById('chk-bypass-xianyu');
+                    if (chk) {
+                        chk.checked = !!settings.localBypassXianyu;
+                    }
+                }
+            } catch (err) {
+                console.error('Failed to load proxy settings:', err);
+            }
+        }
+
+        async function toggleBypassXianyu(checked) {
+            try {
+                const resp = await fetch('/api/checkin/settings', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ localBypassXianyu: checked })
+                });
+                if (!resp.ok) {
+                    throw new Error('Failed to update settings');
+                }
+                const data = await resp.json();
+                console.log('[Proxy Settings] Switch updated:', data.settings);
+            } catch (err) {
+                console.error('Failed to save proxy settings:', err);
+                alert('保存设置失败，请检查网关连接。');
+            }
+        }
 
         // 余额预警阈值读取：localStorage 优先，否则默认 500
         function getBalanceThreshold() {
@@ -2799,22 +2852,24 @@
                 }
 
                 // Render Cache Stat Cards
-                const cacheTokens = globalData.cache_tokens || 0;
-                const promptTokens = globalData.prompt_tokens || 0;
+                const totalInputTokens = globalData.input_tokens ?? globalData.prompt_tokens ?? 0;
+                const netInputTokens = globalData.net_input_tokens ?? totalInputTokens;
+                const cacheReadTokens = globalData.cache_read_tokens ?? globalData.cache_tokens ?? 0;
+                const cacheWriteTokens = globalData.cache_write_tokens ?? 0;
                 const completionTokens = globalData.completion_tokens || 0;
-                const newInput = Math.max(0, promptTokens - cacheTokens);
-                
-                const hitRateVal = promptTokens > 0 ? (cacheTokens / promptTokens * 100).toFixed(1) : '0.0';
+                const hitRateVal = totalInputTokens > 0 ? (cacheReadTokens / totalInputTokens * 100).toFixed(1) : '0.0';
                 
                 const newInputEl = document.getElementById('cache-new-input');
                 const outputEl = document.getElementById('cache-output');
+                const createdEl = document.getElementById('cache-created');
                 const hitEl = document.getElementById('cache-hit');
                 const hitRateEl = document.getElementById('cache-hit-rate');
                 const hitRateBarEl = document.getElementById('cache-hit-rate-bar');
                 
-                if (newInputEl) newInputEl.textContent = formatTokensCn(newInput);
+                if (newInputEl) newInputEl.textContent = formatTokensCn(netInputTokens);
                 if (outputEl) outputEl.textContent = formatTokensCn(completionTokens);
-                if (hitEl) hitEl.textContent = formatTokensCn(cacheTokens);
+                if (createdEl) createdEl.textContent = formatTokensCn(cacheWriteTokens);
+                if (hitEl) hitEl.textContent = formatTokensCn(cacheReadTokens);
                 if (hitRateEl) hitRateEl.textContent = `${hitRateVal}%`;
                 if (hitRateBarEl) hitRateBarEl.style.width = `${hitRateVal}%`;
 
@@ -2834,7 +2889,7 @@
                             const promptTokens = byModel[model].prompt_tokens;
                             const completionTokens = byModel[model].completion_tokens;
                             const cacheTokens = byModel[model].cache_tokens || 0;
-                            const totalTokens = promptTokens + completionTokens + cacheTokens;
+                            const totalTokens = promptTokens + completionTokens;
                             const pct = (requests / maxRequests) * 100;
                             return `
                                 <div class="bar-row">

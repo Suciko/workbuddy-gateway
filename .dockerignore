@@ -1,0 +1,48 @@
+# Ignore Python virtual environments and caches
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Ignore database files
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+
+# Ignore large log files
+logs/
+*.log
+
+# Ignore user credentials and session backups
+.codebuddy_creds/
+accounts/
+.claude/
+.git/
+
+# Ignore local Node modules
+node_modules/
+
+# Ignore AntiGravity persistent state
+antigravity-data/
+antigravity-home/
+antigravity-proxy/accounts.json
+
+# Ignore local status, diagnostics, and experiments
+remote_status.json
+diag_*.png
+diag_*.py
+scratch_*
+leak_remote*.py
+browser_script.txt
+template_claim.png
+
+# Ignore local binary/runtime bundles and private handoff notes
+*.exe
+PRIVATE_PACKAGE_README.txt
+AI_INSTRUCTIONS.md
+Gemini_*交接给AI.md
+Gemini_SSH隧道登录_交接给AI.md
+合作者对AI说的话.txt

@@ -820,16 +820,45 @@ async def add_credential(
     """添加一个新的认证凭证"""
     try:
         data = await request.json()
-        if not data.get("bearer_token"):
+        bearer_token = data.get("bearer_token")
+        user_id = data.get("user_id")
+        filename = data.get("filename")
+        phone = data.get("phone")
+        nickname = data.get("nickname")
+
+        if not bearer_token:
             raise HTTPException(status_code=422, detail="bearer_token is required")
 
         success = codebuddy_token_manager.add_credential(
-            data.get("bearer_token"),
-            data.get("user_id"),
-            data.get("filename")
+            bearer_token,
+            user_id,
+            filename,
+            phone=phone,
+            nickname=nickname
         )
         if not success:
             raise HTTPException(status_code=500, detail="Failed to save credential file")
+        
+        # Sync to SQLite channels database automatically
+        try:
+            import sys
+            import os
+            db_key = bearer_token if bearer_token.startswith("ck_") else f"ck_{bearer_token}"
+            
+            name_override = ""
+            if filename and filename.startswith("synced_account_") and filename.endswith(".json"):
+                acc_num = filename[len("synced_account_"):-5]
+                name_override = f"Tencent-CodeBuddy-{acc_num}"
+                
+            root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            if root_dir not in sys.path:
+                sys.path.insert(0, root_dir)
+            from upsert_channel import upsert
+            
+            db_result = upsert(db_key, name_override)
+            logger.info(f"Automatically synced credential to database: {db_result}")
+        except Exception as sync_ex:
+            logger.error(f"Failed to automatically sync credential to database: {sync_ex}")
         
         return {"message": "Credential added successfully"}
 

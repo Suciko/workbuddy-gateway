@@ -1,12 +1,127 @@
+version: '3.9'
+
 services:
-  codebuddy2api:
+  local_proxy:
     build: .
-    image: sliverkiss/codebuddy2api:latest
+    image: sliverkiss/localproxy:latest
     restart: unless-stopped
-    ports:
-      - "8001:8001"
+    network_mode: "host"
     volumes:
-      - ./config:/app/config
       - ./.codebuddy_creds:/app/.codebuddy_creds
+      - ./accounts:/app/accounts
+      - ./one-api.db:/app/one-api.db
+      - ./db.sqlite:/app/db.sqlite
+      - ./logs:/app/logs
+      - ./dashboard.html:/app/dashboard.html
+      - ./local_proxy.js:/app/local_proxy.js
+      - ./upstream_response_policy.js:/app/upstream_response_policy.js:ro
+      - ./key_quarantine_store.js:/app/key_quarantine_store.js:ro
+      - ./local_proxy_routing_policy.js:/app/local_proxy_routing_policy.js:ro
+      - ./reasoning_delta.js:/app/reasoning_delta.js:ro
+      - ./anthropic_history.js:/app/anthropic_history.js:ro
+      - ./context_pruning.js:/app/context_pruning.js:ro
+      - ./conversation_identity.js:/app/conversation_identity.js:ro
+      - ./quota_failover.js:/app/quota_failover.js
+      - ./antigravity-data:/home/appuser/.config/antigravity-proxy
+      - ./antigravity-home:/home/appuser/.antigravity-claude-proxy
+      - ./antigravity-proxy/src/webui/index.js:/app/antigravity-proxy/src/webui/index.js:ro
+      - ./antigravity-proxy/src/webui/oauth-flow-guard.js:/app/antigravity-proxy/src/webui/oauth-flow-guard.js:ro
+      - ./antigravity-proxy/src/server.js:/app/antigravity-proxy/src/server.js:ro
+      - ./antigravity-proxy/src/constants.js:/app/antigravity-proxy/src/constants.js:ro
+      - ./antigravity-proxy/src/format/request-converter.js:/app/antigravity-proxy/src/format/request-converter.js:ro
+      - ./antigravity-proxy/src/cloudcode/session-manager.js:/app/antigravity-proxy/src/cloudcode/session-manager.js:ro
+      - ./antigravity-proxy/src/cloudcode/request-builder.js:/app/antigravity-proxy/src/cloudcode/request-builder.js:ro
+      - ./antigravity-proxy/src/cloudcode/message-handler.js:/app/antigravity-proxy/src/cloudcode/message-handler.js:ro
+      - ./antigravity-proxy/src/cloudcode/streaming-handler.js:/app/antigravity-proxy/src/cloudcode/streaming-handler.js:ro
+      - ./antigravity-proxy/src/account-manager/strategies/hybrid-strategy.js:/app/antigravity-proxy/src/account-manager/strategies/hybrid-strategy.js:ro
+      - ./get_credits.py:/app/get_credits.py
+      - ./get_stats.py:/app/get_stats.py
+      - ./upsert_channel.py:/app/upsert_channel.py
     env_file:
       - .env
+    environment:
+      - HTTP_PROXY=http://127.0.0.1:7890
+      - HTTPS_PROXY=http://127.0.0.1:7890
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  new-api:
+    image: docker.m.daocloud.io/calciumion/new-api:latest
+    restart: unless-stopped
+    network_mode: "host"
+    volumes:
+      - ./one-api.db:/data/one-api.db
+    environment:
+      - SQLITE_PATH=/data/one-api.db
+      - PORT=3000
+      - TZ=Asia/Shanghai
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  antigravity_admin_sync:
+    image: sliverkiss/localproxy:latest
+    restart: unless-stopped
+    network_mode: "host"
+    depends_on:
+      - new-api
+    volumes:
+      - ./.codebuddy_creds:/app/.codebuddy_creds
+      - ./one-api.db:/app/one-api.db
+      - ./setup_antigravity_channel.py:/app/setup_antigravity_channel.py:ro
+    command:
+      - python
+      - /app/setup_antigravity_channel.py
+      - --watch-admins
+      - --db
+      - /app/one-api.db
+      - --interval
+      - "5"
+      - --initial-delay
+      - "15"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  webapi:
+    build: .
+    image: sliverkiss/localproxy:latest
+    restart: unless-stopped
+    network_mode: "host"
+    volumes:
+      - ./.codebuddy_creds:/app/.codebuddy_creds
+      - ./accounts:/app/accounts
+      - ./one-api.db:/app/one-api.db
+      - ./db.sqlite:/app/db.sqlite
+      - ./logs:/app/logs
+      - ./web.py:/app/web.py
+      - ./dashboard.html:/app/dashboard.html
+      - ./get_credits.py:/app/get_credits.py
+      - ./upsert_channel.py:/app/upsert_channel.py
+    env_file:
+      - .env
+    command: ["hypercorn", "web:app", "--bind", "0.0.0.0:8001"]
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  clash:
+    image: metacubex/mihomo:latest
+    restart: unless-stopped
+    network_mode: "host"
+    volumes:
+      - ./clash:/root/.config/mihomo
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

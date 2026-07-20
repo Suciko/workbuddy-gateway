@@ -6,6 +6,8 @@ import sys
 import requests
 from datetime import datetime, timedelta
 
+XIANYU_FALLBACK_PRIORITY = 80
+
 # Force output to utf-8
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
@@ -43,14 +45,92 @@ def extract_account_name(name):
     if not name:
         return ""
     if name.startswith("Tencent-CodeBuddy-"):
-        suffix = name[len("Tencent-CodeBuddy-"):]
-        if suffix.isdigit():
-            name = "account_" + suffix
-        else:
-            name = suffix
+        name = "account_" + name[len("Tencent-CodeBuddy-"):]
     if name.startswith("synced_"):
         name = name[len("synced_"):]
     return name
+
+
+def build_priority_updates(rows, channel_expirations, channel_credits_left):
+    expiring_channels = sorted(channel_expirations.items(), key=lambda item: item[1])
+    priority_updates = {
+        channel_id: 100 - index
+        for index, (channel_id, _) in enumerate(expiring_channels)
+    }
+
+    for channel_id, _name, key, status in rows:
+        if key and key.startswith("ck_") and status == 1:
+            priority_updates.setdefault(channel_id, 0)
+
+    for channel_id, name, key, status in rows:
+        if not key or status != 1:
+            continue
+        name_lower = (name or "").lower()
+        if key.startswith("ck_"):
+            credits_left = channel_credits_left.get(channel_id, 0.0)
+            if credits_left > 0.05:
+                if "-virtual" in name_lower or "-v" in name_lower.split("-"):
+                    import re
+                    match = re.search(r"-(\d+)-", name_lower)
+                    priority_updates[channel_id] = 200 + int(match.group(1)) if match else 200
+                elif "-duplicate" in name_lower or "-dup" in name_lower or "-d" in name_lower.split("-"):
+                    priority_updates[channel_id] = 150
+            else:
+                priority_updates[channel_id] = 0
+        elif key.startswith("buddy_sk_") or "xianyu" in name_lower:
+            priority_updates[channel_id] = XIANYU_FALLBACK_PRIORITY
+
+    return priority_updates
+
+
+def apply_priority_updates(db_path, rows, priority_updates):
+    if not priority_updates:
+        return
+
+    connection = sqlite3.connect(db_path)
+    try:
+        cursor = connection.cursor()
+        channel_models = {}
+        channel_groups = {}
+        for channel_id, _name, key, status in rows:
+            if not key or status != 1 or channel_id not in priority_updates:
+                continue
+            cursor.execute(
+                'SELECT models, "group" FROM channels WHERE id = ?',
+                (channel_id,),
+            )
+            row = cursor.fetchone()
+            if row:
+                channel_models[channel_id] = row[0]
+                channel_groups[channel_id] = row[1] or "default"
+
+        for channel_id, priority in priority_updates.items():
+            weight = min(max(100 - (100 - priority) * 15, 1), 100) if priority > 0 else 1
+            cursor.execute(
+                "UPDATE channels SET priority = ?, weight = ? WHERE id = ?",
+                (priority, weight, channel_id),
+            )
+            models = [
+                model.strip()
+                for model in channel_models.get(channel_id, "").split(",")
+                if model.strip()
+            ]
+            group = channel_groups.get(channel_id, "default")
+            for model in models:
+                cursor.execute(
+                    'INSERT INTO abilities ("group", model, channel_id, enabled, priority, weight) '
+                    'VALUES (?, ?, ?, 1, ?, ?) '
+                    'ON CONFLICT("group", model, channel_id) DO UPDATE SET '
+                    'enabled=1, priority=excluded.priority, weight=excluded.weight',
+                    (group, model, channel_id, priority, weight),
+                )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
 
 def get_credits():
     db_path = 'one-api.db'
@@ -79,7 +159,7 @@ def get_credits():
             rows = c.fetchall()
             conn.close()
             for channel_id, name, key, status in rows:
-                if key and key.startswith('ck_') and status == 1:
+                if key and (key.startswith('ck_') or key.startswith('buddy_sk_') or 'Xianyu-Buddy' in name) and status == 1:
                     # Filter out obsolete test accounts if we have active credentials
                     acc_name = extract_account_name(name)
                     if active_accounts and acc_name not in active_accounts:
@@ -139,6 +219,7 @@ def get_credits():
 
     results = []
     channel_expirations = {} # channel_id -> earliest_expire_timestamp
+    channel_credits_left = {} # channel_id -> float (total remaining credits)
 
     # Commodity code definitions
     BASIC_CODES = [
@@ -161,6 +242,76 @@ def get_credits():
         name = source["name"]
         key = source["key"]
         try:
+            if key.startswith('buddy_sk_') or 'Xianyu-Buddy' in name:
+                # Xianyu API query logic
+                try:
+                    query_url = "http://114.132.49.199:7355/client/api/query.php"
+                    resp = requests.post(query_url, json={"buddy_key": key}, headers={"Content-Type": "application/json"}, timeout=10)
+                    if resp.status_code != 200:
+                        results.append({
+                            "channel_id": channel_id,
+                            "channel_name": name,
+                            "source": source.get("source"),
+                            "error": f"Xianyu API returned status code {resp.status_code}"
+                        })
+                        continue
+                    resp_json = resp.json()
+                    if not resp_json.get("success"):
+                        results.append({
+                            "channel_id": channel_id,
+                            "channel_name": name,
+                            "source": source.get("source"),
+                            "error": resp_json.get("message", "Unknown error")
+                        })
+                        continue
+                    
+                    data_val = resp_json.get("data", {})
+                    balance = float(data_val.get("credits_balance", 0))
+                    total = float(data_val.get("credits_total", 0))
+                    used = float(data_val.get("credits_used", 0))
+                    
+                    groups = {
+                        "basic": {"total": 0.0, "left": 0.0, "used": 0.0, "refresh_time": "无"},
+                        "gift": {"total": 0.0, "left": 0.0, "used": 0.0, "packages": []},
+                        "extra": {"total": 0.0, "left": 0.0, "used": 0.0, "packages": []}
+                    }
+                    
+                    credit_packs = data_val.get("credit_packs") or []
+                    for pack in credit_packs:
+                        pkg_total = float(pack.get("credits", 0))
+                        pkg_left = float(pack.get("remaining", 0))
+                        pkg_used = pkg_total - pkg_left
+                        expires_at = pack.get("expires_at", "")
+                        pack_name = pack.get("pack_name", "积分包")
+                        
+                        groups["extra"]["packages"].append({
+                            "name": pack_name,
+                            "total": pkg_total,
+                            "left": pkg_left,
+                            "used": pkg_used,
+                            "expire_time": expires_at
+                        })
+                        groups["extra"]["total"] += pkg_total
+                        groups["extra"]["left"] += pkg_left
+                        groups["extra"]["used"] += pkg_used
+                    
+                    results.append({
+                        "channel_id": channel_id,
+                        "channel_name": name,
+                        "source": source.get("source"),
+                        "key_masked": f"{key[:8]}...{key[-8:]}" if len(key) > 15 else key,
+                        "groups": groups
+                    })
+                    continue
+                except Exception as e:
+                    results.append({
+                        "channel_id": channel_id,
+                        "channel_name": name,
+                        "source": source.get("source"),
+                        "error": f"Failed to query Xianyu billing: {e}"
+                    })
+                    continue
+
             # If domestic JWT is prefixed with ck_ for gateway compliance, strip it before forwarding
             request_key = key
             if request_key.startswith('ck_') and request_key[3:].startswith('eyJ'):
@@ -291,6 +442,10 @@ def get_credits():
             for gt in ["gift", "extra"]:
                 groups[gt]["packages"].sort(key=lambda x: x["expire_time"])
 
+            total_left = groups["basic"]["left"] + groups["gift"]["left"] + groups["extra"]["left"]
+            if isinstance(channel_id, int):
+                channel_credits_left[channel_id] = total_left
+
             results.append({
                 "channel_id": channel_id,
                 "channel_name": name,
@@ -309,61 +464,14 @@ def get_credits():
 
     # Update priorities in database automatically to prioritize channels with earliest expiring packages
     try:
-        # Channels with expiring packages sorted by expiration time ascending (earlier first)
-        expiring_channels = sorted(channel_expirations.items(), key=lambda x: x[1])
+        priority_updates = build_priority_updates(
+            rows,
+            channel_expirations,
+            channel_credits_left,
+        )
 
-        priority_updates = {}
-        for i, (chan_id, _) in enumerate(expiring_channels):
-            # Expiring packages get highest priority (100, 99, 98...)
-            priority_updates[chan_id] = 100 - i
 
-        # Non-expiring active Tencent channels get priority 0 (fallback)
-        for r in rows:
-            chan_id, _, key, status = r
-            if key and key.startswith('ck_') and status == 1:
-                if chan_id not in priority_updates:
-                    priority_updates[chan_id] = 0
-
-        if priority_updates:
-            conn = sqlite3.connect(db_path)
-            c = conn.cursor()
-            # 缓存每个渠道的 models / group，用于同步 abilities 表
-            channel_models = {}
-            channel_group = {}
-            for r in rows:
-                chan_id_r, _, key, status = r
-                if key and key.startswith('ck_') and status == 1 and chan_id_r in priority_updates:
-                    # 读取该渠道的 models 和 group 字段
-                    c.execute("SELECT models, \"group\" FROM channels WHERE id = ?", (chan_id_r,))
-                    row_m = c.fetchone()
-                    if row_m:
-                        channel_models[chan_id_r] = row_m[0]
-                        channel_group[chan_id_r] = row_m[1] or "default"
-
-            for chan_id, priority in priority_updates.items():
-                # Also set weight to force traffic towards higher priority channels
-                # Weight calculation: earliest expiring = 100, each tier drops by 15
-                # Non-expiring channels get weight 1 (minimal traffic)
-                weight = max(100 - (100 - priority) * 15, 1) if priority > 0 else 1
-                c.execute("UPDATE channels SET priority = ?, weight = ? WHERE id = ?",
-                          (priority, weight, chan_id))
-
-                # 同步更新 abilities 表 (new-api 实际从这里读取路由决策)
-                # 没有 abilities 记录的 channel 永远不会被选中！
-                models_str = channel_models.get(chan_id, "")
-                group = channel_group.get(chan_id, "default")
-                if models_str:
-                    models = [m.strip() for m in models_str.split(',') if m.strip()]
-                    for model in models:
-                        c.execute(
-                            "INSERT INTO abilities (\"group\", model, channel_id, enabled, priority, weight) "
-                            "VALUES (?, ?, ?, 1, ?, ?) "
-                            "ON CONFLICT(\"group\", model, channel_id) DO UPDATE SET "
-                            "enabled=1, priority=excluded.priority, weight=excluded.weight",
-                            (group, model, chan_id, priority, weight)
-                        )
-            conn.commit()
-            conn.close()
+        apply_priority_updates(db_path, rows, priority_updates)
     except Exception as db_err:
         sys.stderr.write(f"[DB Update Error] {str(db_err)}\n")
 

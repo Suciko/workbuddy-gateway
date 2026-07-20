@@ -5,6 +5,7 @@ import os
 import glob
 import json
 import time
+import sqlite3
 import logging
 from typing import Dict, Optional, List, Any
 from .usage_stats_manager import usage_stats_manager
@@ -27,6 +28,8 @@ class CodeBuddyTokenManager:
         self.usage_count = 0    # Counter for the current credential usage
         self.manual_selected_index = None  # 手动选择的凭证索引
         self.auto_rotation_enabled = True  # 自动轮换开关，默认开启
+        self._last_priority_sort_time = 0  # 上次优先级排序时间戳
+        self._priority_sort_interval = 300  # 排序缓存间隔 (5分钟)
         self.load_all_tokens()
         self.load_state()  # 加载保存的状态
     
@@ -59,6 +62,86 @@ class CodeBuddyTokenManager:
                 logger.error(f"Failed to load credential file {os.path.basename(file_path)}: {e}")
         
         logger.info(f"Loaded a total of {len(self.credentials)} CodeBuddy credentials.")
+
+        # 如果启用了优先级路由，按套餐过期时间排序
+        self._maybe_sort_by_priority()
+
+    def _load_priority_from_db(self) -> Dict[str, int]:
+        """从 one-api.db 读取渠道优先级映射: key_prefix -> priority
+
+        Returns:
+            dict: {key_prefix_8chars: priority_value}
+        """
+        try:
+            from config import get_priority_routing_enabled
+            if not get_priority_routing_enabled():
+                return {}
+
+            db_path = os.path.join(os.path.dirname(__file__), '..', 'one-api.db')
+            if not os.path.exists(db_path):
+                logger.debug("one-api.db not found, skipping priority sort")
+                return {}
+
+            conn = sqlite3.connect('file:' + db_path + '?mode=ro', uri=True)
+            c = conn.cursor()
+            c.execute("SELECT key, priority FROM channels WHERE status = 1 AND key LIKE 'ck_%'")
+            priority_map = {}
+            for row in c.fetchall():
+                key, priority = row
+                if key:
+                    # 用 key 的前8位做匹配 (ck_fq2rm 等)
+                    priority_map[key[:8]] = int(priority or 0)
+            conn.close()
+            logger.debug(f"Loaded {len(priority_map)} channel priorities from one-api.db")
+            return priority_map
+        except Exception as e:
+            logger.debug(f"Failed to read priority from one-api.db: {e}")
+            return {}
+
+    def _maybe_sort_by_priority(self):
+        """如果启用了优先级路由，从 one-api.db 读取优先级并排序凭证列表"""
+        try:
+            from config import get_priority_routing_enabled
+            if not get_priority_routing_enabled():
+                logger.debug("Priority routing disabled, skip sorting")
+                return
+
+            if not self.credentials:
+                return
+
+            now = time.time()
+            if now - self._last_priority_sort_time < self._priority_sort_interval:
+                logger.debug("Priority sort skipped (within cache interval)")
+                return
+
+            priority_map = self._load_priority_from_db()
+            if not priority_map:
+                logger.debug("No priority data available, using default order")
+                self._last_priority_sort_time = now
+                return
+
+            def get_priority(cred):
+                token = cred['data'].get('bearer_token', '')
+                for prefix, priority in priority_map.items():
+                    if token.startswith(prefix):
+                        return -priority  # 负值使高优先级排在前面 (100 > 99)
+                return 0  # 未匹配的排最后
+
+            self.credentials.sort(key=get_priority)
+            self.current_index = 0
+            self.usage_count = 0
+            self._last_priority_sort_time = now
+
+            # 记录排序结果
+            sorted_names = []
+            for cred in self.credentials:
+                token = cred['data'].get('bearer_token', '')
+                prio = -get_priority(cred)
+                filename = os.path.basename(cred['file_path'])
+                sorted_names.append(f"{filename}(P={prio})")
+            logger.info(f"Credentials sorted by package expiry priority: {sorted_names}")
+        except Exception as e:
+            logger.warning(f"Priority sort failed, falling back to default order: {e}")
     
     def load_state(self):
         """加载管理器状态"""
@@ -176,7 +259,10 @@ class CodeBuddyTokenManager:
             logger.info(f"Reset to first valid credential index: {self.current_index}")
 
         rotation_count = get_rotation_count()
-        
+
+        # 在每次获取凭证前，按套餐过期时间优先级重新排序 (带缓存，5分钟内不重复排序)
+        self._maybe_sort_by_priority()
+
         # 如果有手动选择的凭证，优先使用（如果未过期）
         if self.manual_selected_index is not None and 0 <= self.manual_selected_index < len(self.credentials):
             manual_cred = self.credentials[self.manual_selected_index]
@@ -278,7 +364,7 @@ class CodeBuddyTokenManager:
         
         return credentials_info
     
-    def add_credential(self, bearer_token: str, user_id: str = None, filename: str = None) -> bool:
+    def add_credential(self, bearer_token: str, user_id: str = None, filename: str = None, phone: str = None, nickname: str = None) -> bool:
         """添加新的凭证（简化版本，向后兼容）"""
         if not filename:
             filename = f"codebuddy_token_{len(self.credentials) + 1}.json"
@@ -291,6 +377,10 @@ class CodeBuddyTokenManager:
             "user_id": user_id,
             "created_at": int(time.time())
         }
+        if phone:
+            credential_data["phone"] = phone
+        if nickname:
+            credential_data["nickname"] = nickname
         
         return self.add_credential_with_data(credential_data, filename)
     
