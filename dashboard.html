@@ -2852,22 +2852,24 @@
                 }
 
                 // Render Cache Stat Cards
-                const cacheTokens = globalData.cache_tokens || 0;
-                const promptTokens = globalData.prompt_tokens || 0;
+                const totalInputTokens = globalData.input_tokens ?? globalData.prompt_tokens ?? 0;
+                const netInputTokens = globalData.net_input_tokens ?? totalInputTokens;
+                const cacheReadTokens = globalData.cache_read_tokens ?? globalData.cache_tokens ?? 0;
+                const cacheWriteTokens = globalData.cache_write_tokens ?? 0;
                 const completionTokens = globalData.completion_tokens || 0;
-                const newInput = Math.max(0, promptTokens - cacheTokens);
-                
-                const hitRateVal = promptTokens > 0 ? (cacheTokens / promptTokens * 100).toFixed(1) : '0.0';
+                const hitRateVal = totalInputTokens > 0 ? (cacheReadTokens / totalInputTokens * 100).toFixed(1) : '0.0';
                 
                 const newInputEl = document.getElementById('cache-new-input');
                 const outputEl = document.getElementById('cache-output');
+                const createdEl = document.getElementById('cache-created');
                 const hitEl = document.getElementById('cache-hit');
                 const hitRateEl = document.getElementById('cache-hit-rate');
                 const hitRateBarEl = document.getElementById('cache-hit-rate-bar');
                 
-                if (newInputEl) newInputEl.textContent = formatTokensCn(newInput);
+                if (newInputEl) newInputEl.textContent = formatTokensCn(netInputTokens);
                 if (outputEl) outputEl.textContent = formatTokensCn(completionTokens);
-                if (hitEl) hitEl.textContent = formatTokensCn(cacheTokens);
+                if (createdEl) createdEl.textContent = formatTokensCn(cacheWriteTokens);
+                if (hitEl) hitEl.textContent = formatTokensCn(cacheReadTokens);
                 if (hitRateEl) hitRateEl.textContent = `${hitRateVal}%`;
                 if (hitRateBarEl) hitRateBarEl.style.width = `${hitRateVal}%`;
 
