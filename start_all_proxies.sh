@@ -15,7 +15,7 @@ trap cleanup SIGTERM SIGINT
 
 # 启动 Antigravity 反代 (后台进程，端口 8002)
 echo "[Entrypoint] 启动 Antigravity 反代 (端口 8002)..."
-cd /app/antigravity-proxy && PORT=8002 node src/index.js &
+cd /app/antigravity-proxy && HOST=127.0.0.1 PORT=8002 node src/index.js &
 ANTIGRAVITY_PID=$!
 echo "[Entrypoint] Antigravity 反代已启动 (PID: $ANTIGRAVITY_PID)"
 
