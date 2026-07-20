@@ -99,6 +99,14 @@ accounts/account_1/
 └── settings.json
 ```
 
-这些文件从本地 `C:\Users\<用户名>\.workbuddy` 目录复制获得。每个开发者需要用自己的账号。
+这些文件来自开发者自己的 WorkBuddy 登录状态。每位开发者必须使用自己的账号，并把凭证保留在本地被 Git 忽略的目录中；不要通过 Pull Request、Issue、聊天记录或压缩包共享凭证。
 
-详细说明见 [accounts/README.md](accounts/README.md)
+## 提交前检查
+
+```bash
+python -m pytest tests -v
+git diff --cached --check
+git status --short
+```
+
+确认暂存区只包含源码、测试、脱敏配置模板和公开文档。数据库、OAuth 数据、`.env`、日志、截图、运行状态和本地二进制文件不得提交。

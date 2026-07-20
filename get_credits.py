@@ -45,11 +45,7 @@ def extract_account_name(name):
     if not name:
         return ""
     if name.startswith("Tencent-CodeBuddy-"):
-        suffix = name[len("Tencent-CodeBuddy-"):]
-        if suffix.isdigit():
-            name = "account_" + suffix
-        else:
-            name = suffix
+        name = "account_" + name[len("Tencent-CodeBuddy-"):]
     if name.startswith("synced_"):
         name = name[len("synced_"):]
     return name

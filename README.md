@@ -237,3 +237,12 @@ codebuddy2api/
 
 - **需要查看详细日志**:
   - 在 `.env` 文件中设置 `CODEBUDDY_LOG_LEVEL=DEBUG`，然后重启服务。
+
+## 🤝 开放协作
+
+本项目公开源码，欢迎查看、Fork 和提交 Pull Request。维护者通过功能分支进行开发，经过测试和审查后合并到 `main`。
+
+- 开发流程见 [COLLABORATION.md](COLLABORATION.md)。
+- 安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要在公开 Issue 中粘贴密钥、Token、Cookie、数据库或服务器日志。
+- 生产部署应从 `.env.example` 创建本地 `.env`；真实配置不会保存在 Git 中。
+- 公开仓库只包含源码和脱敏模板。服务器地址、账号数据、OAuth 凭证、备份和内部运维资料不属于公开项目资产。
