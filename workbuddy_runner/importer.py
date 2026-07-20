@@ -30,7 +30,9 @@ class AccountImporter:
                 continue
         return found
 
-    def accept_current_account(self, info: dict) -> dict:
+    def accept_current_account(self, info: dict | None) -> dict:
+        if info is None:
+            return {"status": "import_error", "detail": "WorkBuddy 尚未完成本机登录"}
         uid = str(info.get("account", {}).get("uid") or "")
         if not uid:
             return {"status": "import_error", "detail": "缺少账号 UID"}
@@ -45,11 +47,18 @@ class AccountImporter:
         target = self.workspace / "accounts" / account_name
         target.mkdir(parents=True)
         self._backup_state(target)
+        
+        # 优先将凭证上传至服务器；若上传失败，回滚并删除本地备份目录
+        try:
+            self.uploader(info, account_name)
+        except Exception as exc:
+            shutil.rmtree(target, ignore_errors=True)
+            return {"status": "import_error", "detail": f"服务器同步失败: {exc}"}
+
         channel_name = "Tencent-CodeBuddy-" + account_name.removeprefix("account_")
         channel = self.channel_writer("ck_" + access_token, channel_name)
         if not channel or not channel.get("ok"):
             return {"status": "import_error", "detail": "渠道创建失败"}
-        self.uploader(info, account_name)
         self.restart()
         return {"status": "imported", "channel_name": channel_name}
 

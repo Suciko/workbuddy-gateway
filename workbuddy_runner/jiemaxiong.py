@@ -42,12 +42,14 @@ class JiemaxiongClient:
         session=None,
         sleep: Callable[[float], None] = time.sleep,
         max_polls: int = 30,
+        phone_type: int = 1,
     ):
         self.card_key = card_key.strip()
         self.session = session or requests.Session()
         self.sleep = sleep
         self.max_polls = max_polls
         self.card_type = CARD_TYPE
+        self.phone_type = phone_type
         self.base_url = ""
         self.token = ""
 
@@ -85,7 +87,7 @@ class JiemaxiongClient:
         self._ensure_authenticated()
         result = self._post(
             f"api/getPhone?cardType={self.card_type}",
-            {"id": project.project_id, "name": project.name, "type": 2, "phone": "", "pre": "", "igblack": False},
+            {"id": project.project_id, "name": project.name, "type": self.phone_type, "phone": "", "pre": "", "igblack": False},
         )
         self._ensure_success(result)
         data = result.get("data") or {}

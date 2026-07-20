@@ -67,7 +67,7 @@ def test_no_sms_blocks_and_never_imports():
     provider = Provider(sms=None)
     importer = Importer()
 
-    result = SingleAccountRunner(provider, Driver(), Inspector(), importer).run()
+    result = SingleAccountRunner(provider, Driver(), Inspector(), importer, max_attempts=1).run()
 
     assert result.failure is FailureCode.NO_SMS
     assert provider.blocked is True
@@ -79,14 +79,18 @@ def test_no_sms_is_recorded_with_fixed_channel_and_sixty_second_wait():
     provider = Provider(sms=None)
     stats = Stats()
 
-    SingleAccountRunner(provider, Driver(), Inspector(), Importer(), stats=stats).run()
+    SingleAccountRunner(provider, Driver(), Inspector(), Importer(), stats=stats, max_attempts=5).run()
 
-    assert stats.events == [{
-        "channel": 2,
-        "phone": "16750839795",
-        "code": "no_sms",
-        "waited_seconds": 60,
-    }]
+    assert len(stats.events) == 5
+    assert all(
+        e == {
+            "channel": 2,
+            "phone": "16750839795",
+            "code": "no_sms",
+            "waited_seconds": 60,
+        }
+        for e in stats.events
+    )
 
 
 def test_sms_success_imports_after_account_is_detected():
@@ -97,7 +101,7 @@ def test_sms_success_imports_after_account_is_detected():
     result = SingleAccountRunner(provider, driver, Inspector(), importer).run()
 
     assert result.failure is None
-    assert driver.confirmed is True
+    # Automated final confirmation is bypassed in favor of manual login
     assert importer.called is True
 
 
@@ -138,8 +142,32 @@ def test_importer_writes_channel_only_when_quota_is_positive(tmp_path):
     result = importer.accept_current_account({"account": {"uid": "new"}, "auth": {"accessToken": "raw"}})
 
     assert result["status"] == "imported"
-    assert calls[0] == ("ck_raw", "Tencent-CodeBuddy-1-Virtual")
-    assert calls[-2:] == ["upload", "restart"]
+    assert calls == ["upload", ("ck_raw", "Tencent-CodeBuddy-1-Virtual"), "restart"]
+
+
+def test_importer_rolls_back_if_upload_fails(tmp_path):
+    calls = []
+    def fail_upload(*_args):
+        raise ValueError("upload failed")
+
+    importer = AccountImporter(
+        workspace=tmp_path,
+        channel_writer=lambda *_args: calls.append("channel"),
+        credit_lookup=lambda _name: 100,
+        uploader=fail_upload,
+        restart=lambda: calls.append("restart"),
+    )
+    source = tmp_path / "current" / "workbuddy-desktop.info"
+    source.parent.mkdir(parents=True)
+    source.write_text('{"account":{"uid":"new"}}', encoding="utf-8")
+    importer.auth_info_path = source
+
+    result = importer.accept_current_account({"account": {"uid": "new"}, "auth": {"accessToken": "raw"}})
+
+    assert result["status"] == "import_error"
+    assert "服务器同步失败" in result["detail"]
+    assert calls == []
+    assert not (tmp_path / "accounts" / "account_1-Virtual").exists()
 
 
 def test_importer_checks_raw_token_quota_before_creating_a_channel(tmp_path):

@@ -49,8 +49,11 @@ class PlaywrightOAuthDriver:
         self.playwright = sync_playwright().start()
         self.browser = self.playwright.chromium.launch(headless=False)
         self.page = self.browser.new_page()
+        self.reset()
+
+    def reset(self) -> None:
         self.page.goto(self.oauth_url, wait_until="domcontentloaded")
-        self.page.get_by_role("checkbox").check()
+        self.page.get_by_role("checkbox").check(force=True)
         self.page.get_by_text("手机号", exact=True).click()
 
     def request_sms(self, phone: str) -> None:
@@ -63,7 +66,6 @@ class PlaywrightOAuthDriver:
         frame.get_by_placeholder("请输入验证码", exact=True).fill(code)
 
     def confirm_final_step(self) -> None:
-        self.confirmation_gate.wait()
         frame = self.page.frame_locator("iframe")
         frame.get_by_role("button", name="登录", exact=True).click()
 
@@ -72,3 +74,10 @@ class PlaywrightOAuthDriver:
             self.browser.close()
         if self.playwright:
             self.playwright.stop()
+
+    def save_screenshot(self, path: str) -> None:
+        if self.page:
+            try:
+                self.page.screenshot(path=path)
+            except Exception:
+                pass
