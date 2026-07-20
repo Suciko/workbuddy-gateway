@@ -47,7 +47,7 @@ class AccountImporter:
         target = self.workspace / "accounts" / account_name
         target.mkdir(parents=True)
         self._backup_state(target)
-        
+
         # 优先将凭证上传至服务器；若上传失败，回滚并删除本地备份目录
         try:
             self.uploader(info, account_name)

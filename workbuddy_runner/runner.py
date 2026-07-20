@@ -18,13 +18,13 @@ class SingleAccountRunner:
     def run(self) -> RunResult:
         import time
         from .jiemaxiong import PhoneUnavailable, ProviderError
-        
+
         lease = None
         for attempt in range(1, self.max_attempts + 1):
             try:
                 stage_detail = f"(尝试 {attempt}/{self.max_attempts})"
                 self.on_stage(RunStage.ACQUIRING_PHONE, stage_detail)
-                
+
                 try:
                     project = self.provider.find_workbuddy_project()
                     lease = self.provider.acquire_phone(project)
@@ -34,15 +34,15 @@ class SingleAccountRunner:
                     continue
                 except ProviderError as exc:
                     return self._failed(FailureCode.PROVIDER_ERROR, None, str(exc))
-                
+
                 if attempt > 1 and hasattr(self.driver, "reset"):
                     self.driver.reset()
-                
+
                 self.on_stage(RunStage.REQUESTING_SMS, f"{lease.phone} {stage_detail}")
                 self.driver.request_sms(lease.phone)
                 self.on_stage(RunStage.WAITING_FOR_SMS, f"{lease.phone} {stage_detail}")
                 sms = self.provider.wait_for_sms(lease)
-                
+
                 if not sms or not sms.get("sms"):
                     self.provider.block(lease)
                     self._failed(FailureCode.NO_SMS, lease.phone)
@@ -52,11 +52,11 @@ class SingleAccountRunner:
                         pass
                     lease = None
                     continue
-                
+
                 # 成功获取到验证码，向UI发送手机号和验证码细节，并填充到可见浏览器备用
                 self.on_stage(RunStage.SUBMITTING_SMS, f"{lease.phone}:{sms['sms']}")
                 self.driver.submit_sms(str(sms["sms"]))
-                
+
                 # 不再自动点击“登录”，让用户可以在默认浏览器中手动安全登录以绕过风控
                 self.on_stage(RunStage.VERIFYING_ACCOUNT)
                 account = self.inspector.wait_for_new_account()
@@ -70,7 +70,7 @@ class SingleAccountRunner:
                 if status != "imported":
                     detail = imported.get("detail", "") if isinstance(imported, dict) else ""
                     return self._failed(FailureCode.IMPORT_ERROR, lease.phone, detail)
-                
+
                 self.on_stage(RunStage.COMPLETE)
                 return RunResult(stage=RunStage.COMPLETE, phone=lease.phone)
             except Exception as exc:
@@ -80,7 +80,7 @@ class SingleAccountRunner:
                     except Exception:
                         pass
                     lease = None
-                
+
                 if attempt < self.max_attempts:
                     self.on_stage(RunStage.ACQUIRING_PHONE, f"异常重试中: {exc} {stage_detail}")
                     time.sleep(2)

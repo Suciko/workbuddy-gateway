@@ -58,7 +58,7 @@ class Application:
         self._field(outer, 0, "接码熊卡密", self.card_var, show="•")
         self._field(outer, 1, "服务器地址", self.server_url_var)
         self._field(outer, 2, "服务器访问密钥", self.server_key_var, show="•")
-        
+
         ttk.Label(outer, text="卡片类型").grid(row=3, column=0, sticky="w", pady=4)
         self.card_type_combo = ttk.Combobox(
             outer,
@@ -149,7 +149,7 @@ if (-not (Test-Path $ShortcutPath)) {{
         except ValueError as exc:
             messagebox.showerror("OAuth 链接无效", str(exc))
             return
-        
+
         # 在主线程安全读取配置，避免后台线程直接访问 StringVar 组件
         card = self.card_store.load() or ""
         server_url = self.server_url_var.get().strip().rstrip("/")
@@ -224,7 +224,7 @@ if (-not (Test-Path $ShortcutPath)) {{
         title_label.pack(pady=(0, 15))
 
         inst_label = ttk.Label(
-            frame, 
+            frame,
             text="请立即在您的默认浏览器（如 Edge）或 WorkBuddy 网页中输入以下内容登录：",
             wraplength=380,
             justify="center"
@@ -234,7 +234,7 @@ if (-not (Test-Path $ShortcutPath)) {{
         phone_frame = ttk.Frame(frame)
         phone_frame.pack(fill="x", pady=5)
         ttk.Label(phone_frame, text="手机号：", font=("Arial", 12)).pack(side="left")
-        
+
         phone_entry = ttk.Entry(phone_frame, font=("Arial", 14, "bold"), width=15)
         phone_entry.insert(0, phone)
         phone_entry.configure(state="readonly")
@@ -250,7 +250,7 @@ if (-not (Test-Path $ShortcutPath)) {{
         code_frame = ttk.Frame(frame)
         code_frame.pack(fill="x", pady=5)
         ttk.Label(code_frame, text="验证码：", font=("Arial", 12)).pack(side="left")
-        
+
         code_entry = ttk.Entry(code_frame, font=("Arial", 14, "bold"), width=15, foreground="red")
         code_entry.insert(0, code)
         code_entry.configure(state="readonly")
