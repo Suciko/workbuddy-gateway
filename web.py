@@ -112,6 +112,22 @@ async def checkin_dashboard():
     return FileResponse(path, media_type="text/html", headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
 
+def _mask_phone(value) -> str:
+    """脱敏手机号：保留前3后4，中间打码。"""
+    digits = "".join(ch for ch in str(value or "") if ch.isdigit())
+    if len(digits) >= 7:
+        return f"{digits[:3]}****{digits[-4:]}"
+    return "***" if str(value or "") else ""
+
+
+def _mask_nickname(value) -> str:
+    """脱敏昵称：仅保留首字符。"""
+    s = str(value or "")
+    if not s:
+        return ""
+    return (s[0] + "***") if len(s) > 1 else "*"
+
+
 @app.get("/api/checkin/accounts")
 async def cloud_checkin_accounts():
     """Cloud-side account view: lists synced credential files, not desktop sign-in sessions."""
@@ -152,8 +168,8 @@ async def cloud_checkin_accounts():
                 if not phone:
                     user_id = data.get("user_id") or ""
                     if user_id == "1ce34459-ba71-4550-89dd-c1c935076745" or "account_4" in name:
-                        phone = "19012542001"
-                        nickname = "19012542001"
+                        phone = ""
+                        nickname = ""
             except Exception as ex:
                 # 解析失败时不要吞掉整个账号——保留账号行并标记警告，
                 # 否则单个损坏文件会导致“账号列表显示不全”。
@@ -163,8 +179,8 @@ async def cloud_checkin_accounts():
                 "name": name[:-5],
                 "db_size_kb": stat.st_size / 1024,
                 "last_modified": __import__("datetime").datetime.fromtimestamp(stat.st_mtime).strftime("%Y/%m/%d %H:%M:%S"),
-                "phone": phone,
-                "nickname": nickname,
+                "phone": _mask_phone(phone),
+                "nickname": _mask_nickname(nickname),
                 "warning": parse_warning
             })
     return result
@@ -203,7 +219,10 @@ async def cloud_checkin_credits():
     script = os.path.join(os.path.dirname(__file__), "get_credits.py")
     if not os.path.exists(script):
         return JSONResponse({"error": "get_credits.py not found"}, status_code=500)
-    proc = subprocess.run(["python", script], cwd=os.path.dirname(__file__), capture_output=True, text=True, timeout=45)
+    proc = await asyncio.get_running_loop().run_in_executor(
+        None,
+        lambda: subprocess.run(["python", script], cwd=os.path.dirname(__file__), capture_output=True, text=True, timeout=45),
+    )
     if proc.returncode != 0:
         return JSONResponse({"error": proc.stderr or proc.stdout or "get_credits.py failed"}, status_code=500)
     try:
@@ -224,7 +243,10 @@ async def cloud_api_stats():
     script = os.path.join(os.path.dirname(__file__), "get_stats.py")
     if not os.path.exists(script):
         return JSONResponse({"error": "get_stats.py not found"}, status_code=500)
-    proc = subprocess.run(["python", script], cwd=os.path.dirname(__file__), capture_output=True, text=True, timeout=45)
+    proc = await asyncio.get_running_loop().run_in_executor(
+        None,
+        lambda: subprocess.run(["python", script], cwd=os.path.dirname(__file__), capture_output=True, text=True, timeout=45),
+    )
     if proc.returncode != 0:
         return JSONResponse({"error": proc.stderr or proc.stdout or "get_stats.py failed"}, status_code=500)
     try:

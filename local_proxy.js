@@ -47,7 +47,26 @@ const WORKBUDDY_BACKUP_ITEMS = ['local_storage', 'sessions', 'workbuddy.db', 'us
 let currentCheckinProcess = null;
 
 // 用于在内存中跟踪每个渠道会话的历史上下文，以模拟 Prompt Caching (提示词缓存) 命中数据
+// 注意：必须限制容量与存活时间，否则长期运行会无限增长（内存泄漏）。
 const sessionCacheTracker = new Map();
+const SESSION_CACHE_MAX_ENTRIES = 500;
+const SESSION_CACHE_TTL_MS = 60 * 60 * 1000; // 1 小时未使用即淘汰
+
+function rememberSessionContext(cacheKey, value) {
+  const now = Date.now();
+  // 过期淘汰
+  for (const [key, entry] of sessionCacheTracker) {
+    if (now - (entry.lastSeen || 0) > SESSION_CACHE_TTL_MS) sessionCacheTracker.delete(key);
+  }
+  // 容量淘汰（Map 保持插入顺序，先删最旧的）
+  sessionCacheTracker.delete(cacheKey);
+  while (sessionCacheTracker.size >= SESSION_CACHE_MAX_ENTRIES) {
+    const oldestKey = sessionCacheTracker.keys().next().value;
+    if (oldestKey === undefined) break;
+    sessionCacheTracker.delete(oldestKey);
+  }
+  sessionCacheTracker.set(cacheKey, { ...value, lastSeen: now });
+}
 
 // 代理全局持久化设置 (本机默认禁用闲鱼通道)
 let proxySettings = { localBypassXianyu: true };
@@ -125,14 +144,18 @@ function getAverageResponseTime() {
 }
 
 let lastRequestTime = 0;
-let globalFrozenGitStatus = null;
+// 按会话隔离的 gitStatus 冻结快照：Map<sessionKey, { status, lastSeen }>
+// 之前用单个全局变量会把第一个用户/项目的 git 状态改写进所有人的请求，造成跨会话/跨项目上下文污染。
+const frozenGitStatusBySession = new Map();
+const GIT_STATUS_TTL_MS = 10 * 60 * 1000;
 
-function stabilizeGitStatus(clientReq) {
+function stabilizeGitStatus(clientReq, sessionKey) {
   const now = Date.now();
-  // 10 minutes inactivity check to allow refreshing git status
-  if (globalFrozenGitStatus && (now - lastRequestTime > 10 * 60 * 1000)) {
-    globalFrozenGitStatus = null;
-    console.log('[Proxy] Reset frozen gitStatus due to inactivity timeout (>10 min).');
+  const key = sessionKey || 'global';
+
+  // 清理长时间不活跃的会话快照，避免 Map 无限增长；不活跃超时后该会话会重新捕获最新 git 状态。
+  for (const [k, entry] of frozenGitStatusBySession) {
+    if (now - entry.lastSeen > GIT_STATUS_TTL_MS) frozenGitStatusBySession.delete(k);
   }
   lastRequestTime = now;
 
@@ -143,12 +166,16 @@ function stabilizeGitStatus(clientReq) {
     const match = str.match(gitStatusRegex);
     if (match) {
       const currentGitStatus = match[0];
-      if (!globalFrozenGitStatus) {
-        globalFrozenGitStatus = currentGitStatus;
-        console.log('[Proxy] Captured first gitStatus snapshot for caching stabilization.');
-      } else if (currentGitStatus !== globalFrozenGitStatus) {
-        console.log('[Proxy] Stabilized gitStatus to maximize prompt caching (frozen snapshot applied).');
-        return str.replace(gitStatusRegex, globalFrozenGitStatus);
+      const existing = frozenGitStatusBySession.get(key);
+      if (!existing) {
+        frozenGitStatusBySession.set(key, { status: currentGitStatus, lastSeen: now });
+        console.log(`[Proxy] Captured first gitStatus snapshot for session [${key}].`);
+      } else {
+        existing.lastSeen = now;
+        if (currentGitStatus !== existing.status) {
+          console.log(`[Proxy] Stabilized gitStatus for session [${key}] to maximize prompt caching.`);
+          return str.replace(gitStatusRegex, existing.status);
+        }
       }
     }
     return str;
@@ -678,6 +705,19 @@ function sendJSON(res, statusCode, obj) {
   res.end(JSON.stringify(obj));
 }
 
+// 脱敏辅助：账号列表接口对外只返回打码后的手机号/昵称，
+// 避免 local_proxy 监听 0.0.0.0:8000 时在局域网暴露真实 PII。
+function maskPhone(value) {
+  const digits = String(value || '').replace(/\D/g, '');
+  if (digits.length >= 7) return `${digits.slice(0, 3)}****${digits.slice(-4)}`;
+  return String(value || '') ? '***' : '';
+}
+function maskNickname(value) {
+  const s = String(value || '');
+  if (!s) return '';
+  return s.length > 1 ? s[0] + '***' : '*';
+}
+
 // 创建 HTTP 代理服务器
 const server = http.createServer(async (req, res) => {
   // CORS 跨域处理
@@ -838,8 +878,8 @@ const server = http.createServer(async (req, res) => {
             if (!phone) {
               const userId = data.user_id || '';
               if (userId === '1ce34459-ba71-4550-89dd-c1c935076745' || f.includes('account_4')) {
-                phone = '19012542001';
-                nickname = '19012542001';
+                phone = '';
+                nickname = '';
               }
             }
           } catch (ex) {
@@ -854,8 +894,8 @@ const server = http.createServer(async (req, res) => {
             name: nameKey,
             db_size_kb: stat.size / 1024,
             last_modified: formatDateTime(stat.mtime),
-            phone: phone,
-            nickname: nickname,
+            phone: maskPhone(phone),
+            nickname: maskNickname(nickname),
             warning: parseWarning
           });
         }
@@ -906,8 +946,8 @@ const server = http.createServer(async (req, res) => {
               name: f,
               db_size_kb: dbSize,
               last_modified: mtimeStr,
-              phone: phone,
-              nickname: nickname
+              phone: maskPhone(phone),
+              nickname: maskNickname(nickname)
             });
           }
         }
@@ -2286,7 +2326,7 @@ const server = http.createServer(async (req, res) => {
 
 
 
-      stabilizeGitStatus(clientReq);
+      stabilizeGitStatus(clientReq, getSessionCacheKey(apiKey, clientReq.model, clientReq) || requestLeaseId || null);
 
       const originalModel = clientReq.model || '';
       // 清理客户端（如 CC Switch 等）自动追加的类似 [1M]、(1m)、-1m 等上下文长度后缀
@@ -2379,7 +2419,7 @@ const server = http.createServer(async (req, res) => {
 
           // 缓存当前上下文供下次对比
           if (cacheKey) {
-            sessionCacheTracker.set(cacheKey, { systemText, messagesTextList });
+            rememberSessionContext(cacheKey, { systemText, messagesTextList });
           }
 
           if (systemMatches) {
@@ -2872,8 +2912,21 @@ const server = http.createServer(async (req, res) => {
           }
 
           let buffer = '';
+          let streamCompleted = false;
           tencentRes.setEncoding('utf-8');
-          
+
+          // 将缓冲区中残留的、未以换行结尾的最后一行交给同一套解析逻辑处理。
+          const flushTrailingBuffer = () => {
+            const trailing = buffer;
+            buffer = '';
+            if (!trailing || !trailing.trim()) return;
+            try {
+              handleStreamLines([trailing]);
+            } catch (e) {
+              streamParseErrors++;
+            }
+          };
+
           // 是否需要合并思考内容（对于映射的 OpenAI/Claude 兼容模型，客户端不支持 reasoning_content 字段，因此合并为 content 输出）
           const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7-code', 'hy3-preview'].includes(targetModel);
           const shouldMergeReasoning = isChatCompletion && 
@@ -2882,15 +2935,7 @@ const server = http.createServer(async (req, res) => {
           let sentReasoningHeader = false;
           let closedReasoningHeader = false;
           
-          tencentRes.on('data', (chunk) => {
-            if (clientClosed) {
-              tencentRes.destroy();
-              return;
-            }
-            buffer += chunk;
-            const lines = buffer.split('\n');
-            buffer = lines.pop();
-
+          const handleStreamLines = (lines) => {
             for (const line of lines) {
               const trimmed = line.trim();
               if (!trimmed || !trimmed.startsWith('data: ')) continue;
@@ -3213,9 +3258,24 @@ const server = http.createServer(async (req, res) => {
                 streamParseErrors++;
               }
             }
+          };
+
+          tencentRes.on('data', (chunk) => {
+            if (clientClosed) {
+              tencentRes.destroy();
+              return;
+            }
+            buffer += chunk;
+            const lines = buffer.split('\n');
+            buffer = lines.pop();
+            handleStreamLines(lines);
           });
 
           tencentRes.on('end', () => {
+            // 先处理缓冲区里最后一条没有换行结尾的 data: 行，否则末条事件
+            // （通常带 usage / finish_reason 或最后一段内容）会被丢掉。
+            flushTrailingBuffer();
+            streamCompleted = true;
             logStreamDiagnostic('upstream_end', Buffer.byteLength(buffer, 'utf8'));
             if (shouldMergeReasoning && sentReasoningHeader && !closedReasoningHeader) {
               const parsed = {
@@ -3312,6 +3372,23 @@ const server = http.createServer(async (req, res) => {
           });
           tencentRes.on('close', () => {
             logStreamDiagnostic('upstream_close', Buffer.byteLength(buffer, 'utf8'));
+            // 上游异常中断（'end' 未触发）时，如果不主动收尾，客户端会一直挂到自己超时。
+            if (!streamCompleted && !clientClosed && !res.writableEnded) {
+              console.warn('[Proxy] Upstream closed without end event; terminating client stream.');
+              try {
+                if (isAnthropicMessage) {
+                  res.write(`event: message_delta\ndata: ${JSON.stringify({
+                    type: 'message_delta',
+                    delta: { stop_reason: 'end_turn', stop_sequence: null },
+                    usage: { output_tokens: finalCompletionTokens || 0 },
+                  })}\n\n`);
+                  res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+                } else {
+                  res.write('data: [DONE]\n\n');
+                }
+              } catch (e) {}
+              try { res.end(); } catch (e) {}
+            }
           });
         }
         // ---- B. 非流式返回 (Non-Stream) ----
@@ -3321,11 +3398,8 @@ const server = http.createServer(async (req, res) => {
           let buffer = '';
 
           tencentRes.setEncoding('utf-8');
-          tencentRes.on('data', (chunk) => {
-            buffer += chunk;
-            const lines = buffer.split('\n');
-            buffer = lines.pop();
 
+          const consumeNonStreamLines = (lines) => {
             for (const line of lines) {
               const trimmed = line.trim();
               if (!trimmed || !trimmed.startsWith('data: ')) continue;
@@ -3379,9 +3453,26 @@ const server = http.createServer(async (req, res) => {
                 }
               } catch (e) {}
             }
+          };
+
+          const flushNonStreamBuffer = () => {
+            const trailing = buffer;
+            buffer = '';
+            if (trailing && trailing.trim()) {
+              try { consumeNonStreamLines([trailing]); } catch (e) {}
+            }
+          };
+
+          tencentRes.on('data', (chunk) => {
+            buffer += chunk;
+            const lines = buffer.split('\n');
+            buffer = lines.pop();
+            consumeNonStreamLines(lines);
           });
 
           tencentRes.on('end', () => {
+            // 先消费缓冲区中最后一条没有换行结尾的 data: 行，避免丢掉末条 usage/内容。
+            flushNonStreamBuffer();
             // 检测安全分类器是否被合规拦截，如果是，则重写为 safe: false，避免客户端因为解析非JSON而报错
             const payloadStr = JSON.stringify(clientReq);
             const isSafetyClassifier = payloadStr.includes("safety classifier") || (payloadStr.includes("Respond with JSON:") && payloadStr.includes("safe")) || payloadStr.includes("Evaluate if the following command is safe or unsafe");

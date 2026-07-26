@@ -1,84 +1,116 @@
-# --- 敏感凭证 (绝对不能提交) ---
+# =====================================================================
+#  敏感凭证 (绝对不能提交)
+# =====================================================================
 accounts/
 .codebuddy_creds/
 keys.json*
 antigravity-proxy/accounts.json
+*.info
 
-# --- 数据库 ---
+# =====================================================================
+#  数据库 / 运行时状态
+# =====================================================================
 *.db
 *.sqlite
 *.sqlite3
+remote_status.json
 
-# --- 日志 ---
+# =====================================================================
+#  日志
+# =====================================================================
 *.log
 logs/
 
-# --- AI 知识库 (不上传 GitHub，私密共享) ---
-.agents/
+# =====================================================================
+#  Python / 虚拟环境 / 缓存
+# =====================================================================
 __pycache__/
 *.pyc
 *.pyo
 venv/
 .venv/
+.pytest_cache/
 
-# --- 配置文件 (本地覆盖) ---
+# =====================================================================
+#  配置文件 (本地覆盖)
+# =====================================================================
 .env
 config/config.json
 config/local.json
 
-# --- 临时/备份文件 ---
+# =====================================================================
+#  临时 / 备份 / 打包产物
+# =====================================================================
 *.bak
 nul
 scratch/
+scratch_*
 backup_nodejs/
 *.tar.gz
 
-# --- Antigravity Proxy ---
-antigravity-proxy/node_modules/
+# =====================================================================
+#  本地二进制 / 私密交接资料 (不进公开仓库)
+# =====================================================================
+*.exe
+PRIVATE_PACKAGE_README.txt
+AI_INSTRUCTIONS.md
+MEMORY.md
+Gemini_*交接给AI.md
+Gemini_SSH隧道登录_交接给AI.md
+合作者对AI说的话.txt
 
-# --- IDE / 编辑器 ---
+# =====================================================================
+#  一次性 / 实验脚本 (非服务组成部分，已从仓库移除)
+# =====================================================================
+add_nvidia_channel.py
+checkin_api.py
+inject_footer.py
+inject_footer_remote.py
+update_announcements_only.py
+update_announcements_v2.py
+
+# =====================================================================
+#  Windows 自启动辅助脚本 (个人环境)
+# =====================================================================
+install_startup.vbs
+start_proxy_hidden.vbs
+start_workbuddy_single_runner.vbs
+
+# =====================================================================
+#  内部 AI 规划 / 诊断产物
+# =====================================================================
+.agents/
+docs/superpowers/
+diag_*.png
+diag_*.py
+leak_remote*.py
+browser_script.txt
+template_claim.png
+
+# =====================================================================
+#  AntiGravity 本地运行时
+# =====================================================================
+antigravity-proxy/node_modules/
+antigravity-data/
+antigravity-home/
+
+# =====================================================================
+#  Docker (保留 Dockerfile 和 docker-compose.yml)
+# =====================================================================
+docker-compose.override.yml
+
+# =====================================================================
+#  IDE / 编辑器
+# =====================================================================
 .vscode/
 .idea/
 *.swp
 *.swo
 
-# --- OS ---
+# =====================================================================
+#  OS / Git
+# =====================================================================
 Thumbs.db
 .DS_Store
 Desktop.ini
-
-# --- Git worktrees ---
 .worktrees/
-
-# --- 临时/备份文件 ---
-*.bak
-nul
-scratch/
-backup_nodejs/
-*.tar.gz
-
-# --- Docker ---
-# (保留 Dockerfile 和 docker-compose.yml)
-# 本地构建产物不要提交
-docker-compose.override.yml
-
-# --- Local AntiGravity runtime state ---
-antigravity-data/
-antigravity-home/
-
-# --- Local status, diagnostics, and experiments ---
-remote_status.json
-diag_*.png
-diag_*.py
-scratch_*
-leak_remote*.py
-browser_script.txt
-template_claim.png
-
-# --- Local binary/runtime bundles and private handoff notes ---
-*.exe
-PRIVATE_PACKAGE_README.txt
-AI_INSTRUCTIONS.md
-Gemini_*交接给AI.md
-Gemini_SSH隧道登录_交接给AI.md
-合作者对AI说的话.txt
