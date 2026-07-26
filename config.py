@@ -29,7 +29,9 @@ _DEFAULT_CONFIG = {
     "CODEBUDDY_INTERNET_ENVIRONMENT": "",
     "CODEBUDDY_CREDS_DIR": ".codebuddy_creds",
     "CODEBUDDY_LOG_LEVEL": "INFO",
-    "CODEBUDDY_MODELS": "claude-4.0,claude-3.7,gpt-5,gpt-5-mini,gpt-5-nano,o4-mini,gemini-2.5-flash,gemini-2.5-pro,auto-chat",
+    # 上游实际提供的模型 id（取自 CodeBuddy 模型目录，不是显示名）。
+    # 旧的 claude-*/gpt-*/gemini-* 全部返回 "service info not found"，已无一可用。
+    "CODEBUDDY_MODELS": "hy3,hy3-preview-agent,glm-5.2,glm-5.1,glm-5.0-turbo,glm-5v-turbo,kimi-k3-1,kimi-k2.7,kimi-k2.6,deepseek-v4-pro,deepseek-v4-flash,minimax-m3",
     "CODEBUDDY_ROTATION_COUNT": 1,
     "CODEBUDDY_PRIORITY_ROUTING": True,
     "CODEBUDDY_SSL_VERIFY": True
@@ -125,11 +127,14 @@ def get_codebuddy_api_endpoint() -> str:
     if endpoint:
         return endpoint.rstrip("/")
 
-    # Auto-resolve official endpoint from internet environment when endpoint is not explicitly set.
-    internet_env = str(_get_config_value("CODEBUDDY_INTERNET_ENVIRONMENT") or "").strip().lower()
-    if internet_env in ("internal", "ioa"):
-        return "https://copilot.tencent.com"
-    return "https://www.codebuddy.ai"
+    # 未显式配置时的默认上游。
+    #
+    # 原先内网(internal/ioa)走 copilot.tencent.com、其余走 www.codebuddy.ai，
+    # 但 www.codebuddy.ai 的 /v2/chat/completions 已停止服务：真 token、垃圾
+    # token、不带 Authorization 三者返回完全相同的 APISIX 网关级 401，说明凭证
+    # 根本没被校验到。实际在服务的是 copilot.tencent.com（local_proxy.js 一直
+    # 用的也是它），因此两种环境统一指向它。
+    return "https://copilot.tencent.com"
 
 def get_codebuddy_auth_mode() -> str:
     return str(_get_config_value("CODEBUDDY_AUTH_MODE") or "auto").strip().lower()
