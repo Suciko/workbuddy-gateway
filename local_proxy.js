@@ -256,15 +256,22 @@ const MODEL_MAPPING = {
   'x-glm5.1': 'glm-5.1',
   'x-glm5v': 'glm-5v-turbo',
   'x-kimi2.6': 'kimi-k2.6',
-  'x-kimi2.7code': 'kimi-k2.7-code',
-  'x-hy3': 'hy3-preview',
+  'x-kimi2.7code': 'kimi-k2.7',
+  'x-hy3': 'hy3',
   'x-mxm3': 'minimax-m3',
+  'x-kimi3': 'kimi-k3-1',
 
   // --- Hunyuan 系列 ---
-  'hy3-preview': 'hy3-preview',
-  'hunyuan-3-preview': 'hy3-preview',
+  // 注意 hy3 与 hy3-preview-agent 是两个不同模型（前者 x0.00，后者 x0.04）。
+  // 旧配置里的 "hy3-preview" 是显示名而非 id，上游不认，这里保留为别名。
+  'hy3': 'hy3',
+  'hy3-preview': 'hy3-preview-agent',
+  'hy3-preview-agent': 'hy3-preview-agent',
+  'hunyuan-3-preview': 'hy3-preview-agent',
 
   // --- 智谱 GLM 系列 ---
+  'glm-5.0-turbo': 'glm-5.0-turbo',
+  'glm-5-turbo': 'glm-5.0-turbo',
   'glm-5.2': 'glm-5.2',
   'glm5.2': 'glm-5.2',
   'glm-5.2[1M]': 'glm-5.2',
@@ -279,8 +286,13 @@ const MODEL_MAPPING = {
   'minimax-m3': 'minimax-m3',
 
   // --- Kimi 系列 ---
-  'kimi-k2.7-code': 'kimi-k2.7-code',
+  // 上游 id 是 kimi-k2.7 / kimi-k3-1；"Kimi-K2.7-Code" 只是显示名。
+  'kimi-k2.7': 'kimi-k2.7',
+  'kimi-k2.7-code': 'kimi-k2.7',
+  'kimi-k3': 'kimi-k3-1',
+  'kimi-k3-1': 'kimi-k3-1',
   'kimi-k2.6': 'kimi-k2.6',
+  'kimi-k2.5': 'kimi-k2.5',
 
   // --- DeepSeek V4 系列 ---
   'deepseek-v4-flash': 'deepseek-v4-flash',
@@ -297,6 +309,26 @@ const MODEL_MAPPING = {
   'claude-3-7-sonnet': 'deepseek-v4-pro',
   'claude-3-7-sonnet-20250219': 'deepseek-v4-pro'
 };
+
+// 各模型支持的思考档，取自 CodeBuddy 模型目录的 reasoning.supportedEfforts
+// （客户端缓存于 accounts/<账号>/local_storage/entry_*.info）。
+// 不在此表中的模型是 onlyReasoning + 固定 effort=medium，上游不接受档位选择，
+// 因此不应注入 reasoning_effort。
+const THINKING_EFFORTS = {
+  'glm-5.2': ['high', 'xhigh'],
+  'deepseek-v4-pro': ['high', 'xhigh'],
+  'deepseek-v4-flash': ['high', 'xhigh'],
+  'hy3': ['low', 'high'],
+  'hy3-preview-agent': ['low', 'high']
+};
+
+// 把客户端传来的 reasoning_effort 收敛到该模型实际支持的档位，
+// 未支持的值回落到目录里的 defaultEffort（这几个模型都是 high）。
+function resolveThinkingEffort(targetModel, requested) {
+  const supported = THINKING_EFFORTS[targetModel];
+  if (!supported) return null;
+  return supported.includes(requested) ? requested : 'high';
+}
 
 // 辅助函数：针对高危合规审查词汇（如 DoS, exploit, C2 等网络安全术语）的通用清洗器。
 // 腾讯 API 的合规引擎不仅在首轮系统提示词中拦截这些词汇，在整个对话历史（messages 中的 user/assistant/tool 消息）中同样会扫描拦截。
@@ -1874,8 +1906,8 @@ const server = http.createServer(async (req, res) => {
   // 一键整合：账号 / API key -> channels 表
   // ============================================
   const SQLITE_DB = path.join(__dirname, 'one-api.db');
-  // 与现有 3 个渠道一致的模型列表
-  const DEFAULT_MODELS = 'hy3-preview,glm-5.2,glm-5.1,glm-5v-turbo,minimax-m3,kimi-k2.7-code,kimi-k2.6,deepseek-v4-flash,deepseek-v4-pro';
+  // 与现有渠道一致的模型列表（id 取自 CodeBuddy 模型目录，不是显示名）
+  const DEFAULT_MODELS = 'hy3,hy3-preview-agent,glm-5.2,glm-5.1,glm-5.0-turbo,glm-5v-turbo,kimi-k3-1,kimi-k2.7,kimi-k2.6,deepseek-v4-pro,deepseek-v4-flash,minimax-m3';
   const PROXY_BASE_URL = 'http://127.0.0.1:8000';
   // FastAPI (8001) 基址，用于代理 OAuth 登录流程
   const FASTAPI_BASE = 'http://127.0.0.1:8001';
@@ -2029,15 +2061,18 @@ const server = http.createServer(async (req, res) => {
   // 1. 获取模型列表
   if (isModelsList) {
     const displayModels = [
-      'hy3-preview',
+      'hy3',
+      'hy3-preview-agent',
       'glm-5.2',
       'glm-5.1',
+      'glm-5.0-turbo',
       'glm-5v-turbo',
-      'minimax-m3',
-      'kimi-k2.7-code',
+      'kimi-k3-1',
+      'kimi-k2.7',
       'kimi-k2.6',
+      'deepseek-v4-pro',
       'deepseek-v4-flash',
-      'deepseek-v4-pro'
+      'minimax-m3'
     ];
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
@@ -2447,7 +2482,7 @@ const server = http.createServer(async (req, res) => {
         Object.assign(tencentPayload, clientReq, { model: targetModel, stream: true });
 
         // 自动注入支持思考的模型 (如 DeepSeek V4, GLM-5.2) 思考模式
-        const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7-code', 'hy3-preview'].includes(targetModel);
+        const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7', 'hy3', 'hy3-preview-agent'].includes(targetModel);
         if (isThinkingModel) {
           const thinkingType = clientReq.thinking?.type;
           const isDefaultThinking = ['deepseek-v4-pro', 'glm-5.2'].includes(targetModel);
@@ -2458,7 +2493,12 @@ const server = http.createServer(async (req, res) => {
             (isDefaultThinking && thinkingType !== 'disabled');
 
           if (shouldEnableThinking) {
-            tencentPayload.reasoning_effort = clientReq.reasoning_effort || 'high';
+            // 收敛到该模型实际支持的档位：glm-5.2 / deepseek-v4-* 是 high|xhigh，
+            // hy3 系列是 low|high。不在支持表里的模型（onlyReasoning 固定 medium）
+            // 保持原有行为，仍按 high 下发。
+            tencentPayload.reasoning_effort =
+              resolveThinkingEffort(targetModel, clientReq.reasoning_effort) ||
+              clientReq.reasoning_effort || 'high';
           }
         }
       } 
@@ -2625,7 +2665,7 @@ const server = http.createServer(async (req, res) => {
         }
 
         // 自动注入支持思考的模型 (如 DeepSeek V4, GLM-5.2) 思考模式
-        const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7-code', 'hy3-preview'].includes(targetModel);
+        const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7', 'hy3', 'hy3-preview-agent'].includes(targetModel);
         if (isThinkingModel) {
           const thinkingType = clientReq.thinking?.type;
           const isDefaultThinking = ['deepseek-v4-pro', 'glm-5.2'].includes(targetModel);
@@ -2638,7 +2678,12 @@ const server = http.createServer(async (req, res) => {
             (isDefaultThinking && thinkingType !== 'disabled');
 
           if (shouldEnableThinking) {
-            tencentPayload.reasoning_effort = clientReq.reasoning_effort || 'high';
+            // 收敛到该模型实际支持的档位：glm-5.2 / deepseek-v4-* 是 high|xhigh，
+            // hy3 系列是 low|high。不在支持表里的模型（onlyReasoning 固定 medium）
+            // 保持原有行为，仍按 high 下发。
+            tencentPayload.reasoning_effort =
+              resolveThinkingEffort(targetModel, clientReq.reasoning_effort) ||
+              clientReq.reasoning_effort || 'high';
             console.log(`[Proxy] Thinking ENABLED for ${targetModel} | thinkingType=${thinkingType} | reasoning_effort=${tencentPayload.reasoning_effort}`);
           } else {
             console.log(`[Proxy] Thinking DISABLED for ${targetModel} | thinkingType=${thinkingType} | reasoning_effort=${clientReq.reasoning_effort}`);
@@ -2682,7 +2727,7 @@ const server = http.createServer(async (req, res) => {
         const attemptPayload = JSON.parse(JSON.stringify(baseTencentPayload));
 
         // 清理上游不支持的 OpenAI/Anthropic 特有参数，防止 400 Invalid request parameters 报错
-        const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7-code', 'hy3-preview'].includes(targetModel);
+        const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7', 'hy3', 'hy3-preview-agent'].includes(targetModel);
         if (!isThinkingModel) {
           delete attemptPayload.reasoning_effort;
         }
@@ -2713,9 +2758,11 @@ const server = http.createServer(async (req, res) => {
             'glm-5v-turbo': 'x-glm5v',
             'deepseek-v4-pro': 'x-dsv4p',
             'deepseek-v4-flash': 'x-dsv4f',
-            'kimi-k2.7-code': 'x-kimi2.7code',
+            'kimi-k2.7': 'x-kimi2.7code',
             'kimi-k2.6': 'x-kimi2.6',
-            'hy3-preview': 'x-hy3',
+            'kimi-k3-1': 'x-kimi3',
+            'hy3': 'x-hy3',
+            'hy3-preview-agent': 'x-hy3',
             'minimax-m3': 'x-mxm3'
           };
           attemptPayload.model = xianyuModelMap[cleanAttemptModel] || cleanAttemptModel;
@@ -2916,7 +2963,7 @@ const server = http.createServer(async (req, res) => {
           };
 
           // 是否需要合并思考内容（对于映射的 OpenAI/Claude 兼容模型，客户端不支持 reasoning_content 字段，因此合并为 content 输出）
-          const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7-code', 'hy3-preview'].includes(targetModel);
+          const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7', 'hy3', 'hy3-preview-agent'].includes(targetModel);
           const shouldMergeReasoning = isChatCompletion && 
             !['deepseek-reasoner', 'deepseek-r1', 'deepseek-v3'].some(name => originalModel.toLowerCase().includes(name)) &&
             !isThinkingModel;
@@ -3065,7 +3112,7 @@ const server = http.createServer(async (req, res) => {
                 }
                 else if (isAnthropicMessage) {
                   // A. 转换思考过程
-                  const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7-code', 'hy3-preview'].includes(targetModel);
+                  const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7', 'hy3', 'hy3-preview-agent'].includes(targetModel);
                   const isDefaultThinking = ['deepseek-v4-pro', 'glm-5.2'].includes(targetModel);
                   const clientWantsThinking = 
                     clientReq.thinking?.type === 'enabled' || 
@@ -3481,7 +3528,7 @@ const server = http.createServer(async (req, res) => {
 
             if (isChatCompletion) {
               const assistantMessage = { role: "assistant", content: accumulatedContent || null };
-              const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7-code', 'hy3-preview'].includes(targetModel);
+              const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7', 'hy3', 'hy3-preview-agent'].includes(targetModel);
               const shouldMergeReasoning = !['deepseek-reasoner', 'deepseek-r1', 'deepseek-v3'].some(name => originalModel.toLowerCase().includes(name)) && !isThinkingModel;
               
               if (accumulatedReasoning) {
@@ -3568,7 +3615,7 @@ const server = http.createServer(async (req, res) => {
             }
             else if (isAnthropicMessage) {
               const contentBlocks = [];
-              const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7-code', 'hy3-preview'].includes(targetModel);
+              const isThinkingModel = ['deepseek-v4-pro', 'deepseek-v4-flash', 'glm-5.2', 'glm-5.1', 'kimi-k2.7', 'hy3', 'hy3-preview-agent'].includes(targetModel);
               const isDefaultThinking = ['deepseek-v4-pro', 'glm-5.2'].includes(targetModel);
               const clientWantsThinking = 
                 clientReq.thinking?.type === 'enabled' || 
