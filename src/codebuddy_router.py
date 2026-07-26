@@ -319,13 +319,28 @@ class SSEConnectionManager:
         self.retry_delay = retry_delay
     
     async def stream_with_retry(self, stream_func, *args, **kwargs):
-        """带重连的流式处理"""
+        """带重连的流式处理。
+
+        重要：一旦已经向客户端发出过内容分片，就不能再重试——重试会重新发起上游请求
+        并从头重放整个回答，客户端会收到"半截 + 完整第二遍"的重复内容。
+        因此只在"尚未输出任何分片"时才允许重连。
+        """
         for attempt in range(self.max_retries + 1):
+            emitted = False
             try:
                 async for chunk in stream_func(*args, **kwargs):
+                    emitted = True
                     yield chunk
                 break  # 成功完成，退出重试循环
             except (httpx.TimeoutException, httpx.NetworkError) as e:
+                if emitted:
+                    # 已经吐过内容：不能重放，只能如实报错结束，避免重复输出。
+                    logger.error(f"流式传输中断（已输出部分内容，不重试以避免重复）: {e}")
+                    yield format_sse_error(
+                        f"Stream interrupted after partial output: {str(e)}",
+                        "stream_interrupted",
+                    )
+                    return
                 if attempt < self.max_retries:
                     wait_time = self.retry_delay * (2 ** attempt)  # 指数退避: 1s, 2s, 4s
                     logger.warning(f"连接失败，{wait_time}秒后重试 (第{attempt + 1}次): {e}")
@@ -528,10 +543,11 @@ class CodeBuddyStreamService:
                         if not line.strip() or line.startswith(':'):
                             continue
                         
-                        # 检查是否结束
-                        if '[DONE]' in line:
+                        # 检查是否结束（必须精确匹配 SSE 终止哨兵；
+                        # 用 '[DONE]' in line 会被正文中含该字面量的内容误判，导致回答被截断）
+                        if line.strip() == 'data: [DONE]':
                             # 标准SSE事件分隔：每个事件以空行结束
-                            yield line + '\n\n'
+                            yield 'data: [DONE]\n\n'
                             return
                         
                         # 解析SSE数据

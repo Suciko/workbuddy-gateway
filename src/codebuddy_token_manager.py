@@ -238,6 +238,10 @@ class CodeBuddyTokenManager:
         if not self.credentials:
             return None
         
+        # 先按优先级排序（排序时会重置 current_index），再基于最终顺序过滤过期凭证；
+        # 避免"先用旧顺序算好有效索引、随后 _maybe_sort_by_priority 重排导致索引错位/返回过期凭证"的 bug。
+        self._maybe_sort_by_priority()
+
         # 过滤掉过期的凭证
         valid_credentials = []
         for i, cred in enumerate(self.credentials):
@@ -259,9 +263,6 @@ class CodeBuddyTokenManager:
             logger.info(f"Reset to first valid credential index: {self.current_index}")
 
         rotation_count = get_rotation_count()
-
-        # 在每次获取凭证前，按套餐过期时间优先级重新排序 (带缓存，5分钟内不重复排序)
-        self._maybe_sort_by_priority()
 
         # 如果有手动选择的凭证，优先使用（如果未过期）
         if self.manual_selected_index is not None and 0 <= self.manual_selected_index < len(self.credentials):
@@ -394,8 +395,15 @@ class CodeBuddyTokenManager:
         
         if not filename.endswith('.json'):
             filename += '.json'
-        
-        file_path = os.path.join(self.creds_dir, filename)
+
+        # 安全加固：防止路径遍历（如 filename="../../config/config"）。
+        # 只保留文件名部分，并确认最终解析路径仍位于凭证目录内，否则拒绝写入。
+        filename = os.path.basename(filename)
+        creds_root = os.path.realpath(self.creds_dir)
+        file_path = os.path.realpath(os.path.join(creds_root, filename))
+        if not filename or os.path.dirname(file_path) != creds_root:
+            logger.error(f"Rejected credential filename (path traversal attempt): {filename!r}")
+            return False
         
         # 确保必要字段存在
         if 'created_at' not in credential_data:
