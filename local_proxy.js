@@ -472,7 +472,9 @@ function mergeConsecutiveRoles(messages) {
   return merged;
 }
 
-// 辅助函数：逆向替换逻辑保持直通
+// 辅助函数：逆向替换逻辑保持直通。
+// 目前无调用方——响应链路上的包装已移除（恒等操作，见 res.write/res.end）。
+// 若将来真的需要对响应做逆向关键词替换，在这里实现并重新接线即可。
 function reverseKeywordReplacement(text) {
   return text;
 }
@@ -2075,15 +2077,9 @@ const server = http.createServer(async (req, res) => {
         accumulatedResponseLength += chunk.length;
       }
     }
-    if (apiKey && apiKey.startsWith('ck_')) {
-      if (typeof chunk === 'string') {
-        chunk = reverseKeywordReplacement(chunk);
-      } else if (Buffer.isBuffer(chunk)) {
-        let str = chunk.toString('utf8');
-        str = reverseKeywordReplacement(str);
-        chunk = Buffer.from(str, 'utf8');
-      }
-    }
+    // 这里原先对 ck_ 渠道的每个 chunk 走一遍 reverseKeywordReplacement，
+    // 但它是恒等函数，Buffer 分支等于白做一次 Buffer→utf8→Buffer 转换：
+    // 纯浪费 CPU，且 chunk 若切在多字节字符中间还会被转成替换字符而损坏内容。
     return originalWrite.call(res, chunk, encoding, callback);
   };
 
@@ -2095,15 +2091,7 @@ const server = http.createServer(async (req, res) => {
         accumulatedResponseLength += chunk.length;
       }
     }
-    if (apiKey && apiKey.startsWith('ck_')) {
-      if (typeof chunk === 'string') {
-        chunk = reverseKeywordReplacement(chunk);
-      } else if (Buffer.isBuffer(chunk)) {
-        let str = chunk.toString('utf8');
-        str = reverseKeywordReplacement(str);
-        chunk = Buffer.from(str, 'utf8');
-      }
-    }
+    // 同 res.write：恒等替换已移除，见上方说明。
     const ret = originalEnd.call(res, chunk, encoding, callback);
 
     if (requestLeaseId === 'zzx') {

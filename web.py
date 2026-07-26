@@ -55,10 +55,13 @@ app = FastAPI(
 )
 
 # CORS中间件
+# allow_credentials 必须为 False：与 allow_origins=["*"] 同时开启时，中间件会反射
+# 任意请求 Origin 并附带 Allow-Credentials: true。本服务只用 bearer token 鉴权
+# （不依赖 cookie），因此关闭 credentials 不影响任何现有前端。
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )

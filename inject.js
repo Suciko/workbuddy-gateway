@@ -145,6 +145,8 @@
         }
     }
 
+    let themeObserver = null;
+
     function renderIframe() {
         const contentArea = document.querySelector('.semi-layout-content, .ant-layout-content, main');
         if (contentArea) {
@@ -176,7 +178,12 @@
                 wrapper.innerHTML = `<iframe src="${iframeSrc}" style="width: 100%; height: 100%; border: none; border-radius: 12px; background: transparent;"></iframe>`;
                 contentArea.appendChild(wrapper);
 
-                // Setup MutationObserver to notify theme change dynamically
+                // Setup MutationObserver to notify theme change dynamically.
+                // 先断开上一次的，否则每次重建 iframe 都会多挂一个永不回收的 observer。
+                if (themeObserver) {
+                    themeObserver.disconnect();
+                    themeObserver = null;
+                }
                 const observer = new MutationObserver(() => {
                     const currentDark = document.body.classList.contains('dark') || 
                                         document.documentElement.classList.contains('dark') ||
@@ -190,6 +197,7 @@
                 });
                 observer.observe(document.body, { attributes: true, attributeFilter: ['class', 'theme-mode'] });
                 observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'theme-mode'] });
+                themeObserver = observer;
             }
             
             wrapper.style.display = 'block';
@@ -1236,28 +1244,50 @@ const stream = await openai.chat.completions.create({
           'Flip.min.js'
         ];
         var loaded = 0;
+        var failed = 0;
+
+        // 每个脚本无论成功还是失败都要结算一次：只统计 onload 的话，任何一个 CDN
+        // 脚本挂掉都会让计数永远差一个，loadSlater() 再也不会被调用，动画永久不初始化。
+        function settleGsap() {
+          if (loaded + failed !== files.length) return;
+
+          if (window.gsap && typeof gsap.registerPlugin === 'function') {
+            try {
+              gsap.registerPlugin(
+                ScrollTrigger, SplitText, CustomEase, InertiaPlugin,
+                Observer, Draggable, DrawSVGPlugin, ScrambleTextPlugin,
+                MorphSVGPlugin, Flip
+              );
+            } catch (e) {
+              console.warn('[Injected] GSAP 插件注册失败，动画降级：', e);
+            }
+          }
+
+          if (failed > 0) {
+            console.warn('[Injected] GSAP 有 ' + failed + '/' + files.length + ' 个脚本加载失败，动画降级。');
+          }
+
+          window.__gsapReady = failed === 0 && !!window.gsap;
+          loadSlater();
+        }
+
         files.forEach(function(file) {
           let existing = document.querySelector(`script[src*="${file}"]`);
           if (existing) {
-             if (++loaded === files.length) {
-                window.__gsapReady = true;
-                loadSlater();
-             }
+             loaded++;
+             settleGsap();
              return;
           }
           var s = document.createElement('script');
           s.src = base + file;
           s.className = 'aetherverse-gsap-script';
           s.onload = function() {
-            if (++loaded === files.length) {
-              gsap.registerPlugin(
-                ScrollTrigger, SplitText, CustomEase, InertiaPlugin,
-                Observer, Draggable, DrawSVGPlugin, ScrambleTextPlugin,
-                MorphSVGPlugin, Flip
-              );
-              window.__gsapReady = true;
-              loadSlater();
-            }
+            loaded++;
+            settleGsap();
+          };
+          s.onerror = function() {
+            failed++;
+            settleGsap();
           };
           document.head.appendChild(s);
         });
@@ -1418,7 +1448,15 @@ const stream = await openai.chat.completions.create({
         });
     }
 
+    let scrollTimelineHandler = null;
+
     function setupScrollTimeline() {
+        // 每次重建落地页都会再调一次；不先移除旧监听的话会无限累积。
+        if (scrollTimelineHandler) {
+            window.removeEventListener('scroll', scrollTimelineHandler);
+            scrollTimelineHandler = null;
+        }
+
         const cards = document.querySelectorAll('.colum_card_main');
         const scrollHandler = () => {
             const viewportHeight = window.innerHeight;
@@ -1429,6 +1467,7 @@ const stream = await openai.chat.completions.create({
                 }
             });
         };
+        scrollTimelineHandler = scrollHandler;
         window.addEventListener('scroll', scrollHandler);
         scrollHandler();
     }

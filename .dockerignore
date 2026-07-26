@@ -39,6 +39,13 @@ leak_remote*.py
 browser_script.txt
 template_claim.png
 
+# Secrets: injected at runtime via compose `env_file:`, must never be baked
+# into the image. `COPY . .` would otherwise copy .env in with its 0600
+# root-owned mode, and the app (dropped to `appuser` by entrypoint.sh via
+# gosu) then crash-loops on PermissionError reading /app/.env.
+.env
+.env.*
+
 # Ignore local binary/runtime bundles and private handoff notes
 *.exe
 PRIVATE_PACKAGE_README.txt

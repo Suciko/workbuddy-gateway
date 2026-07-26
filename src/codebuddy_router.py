@@ -56,15 +56,13 @@ class SecurityConfig:
     
     @staticmethod
     def get_ssl_verify() -> bool:
-        """获取SSL验证设置 - 默认关闭，可通过环境变量启用"""
-        import os
-        # 默认关闭SSL验证，只有明确设置为true时才启用
-        ssl_verify_env = os.getenv("CODEBUDDY_SSL_VERIFY", "false").lower()
-        ssl_verify = ssl_verify_env == "true"
-        
+        """获取SSL验证设置 - 默认开启，只有明确设为 false 才关闭"""
+        from config import get_ssl_verify as _get_ssl_verify
+        ssl_verify = _get_ssl_verify()
+
         if not ssl_verify:
-            logger.warning("⚠️  SSL验证已禁用 - 仅在开发环境使用！生产环境请设置 CODEBUDDY_SSL_VERIFY=true")
-        
+            logger.warning("⚠️  SSL验证已禁用 - 上游请求携带凭证，关闭校验可被中间人截取！仅限本地调试")
+
         return ssl_verify
 
 # --- HTTP 客户端配置 ---
@@ -202,10 +200,16 @@ class OpenAICompatibilityConverter:
     @staticmethod
     def convert_sse_chunk_to_openai_format(chunk_data: Dict[str, Any], tool_call_index_map: Dict[str, int]) -> Dict[str, Any]:
         """将CodeBuddy SSE块转换为OpenAI格式"""
-        if not chunk_data.get('choices'):
+        # 上游偶尔会把 choices 发成 dict 而非 list；直接下标会抛错并中断整个流，
+        # 所以这里按“无法识别就原样归一化”处理。
+        choices = chunk_data.get('choices')
+        if not choices or not isinstance(choices, list):
             return OpenAICompatibilityConverter.normalize_openai_chunk(chunk_data)
-        
-        choice = chunk_data['choices'][0]
+
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            return OpenAICompatibilityConverter.normalize_openai_chunk(chunk_data)
+
         delta = choice.get('delta', {})
         tool_calls = delta.get('tool_calls', [])
         
@@ -892,8 +896,10 @@ async def select_credential(
     try:
         data = await request.json()
         index = data.get("index")
-        if index is None:
-            raise HTTPException(status_code=422, detail="index is required")
+        # 与 delete_credential 保持一致：不校验类型的话，传 "0" 会在下游抛 TypeError，
+        # 变成不透明的 500 而不是 422。
+        if index is None or not isinstance(index, int) or isinstance(index, bool):
+            raise HTTPException(status_code=422, detail="Valid integer index is required")
 
         if not codebuddy_token_manager.set_manual_credential(index):
             raise HTTPException(status_code=400, detail="Invalid credential index")

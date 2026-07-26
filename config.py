@@ -31,7 +31,8 @@ _DEFAULT_CONFIG = {
     "CODEBUDDY_LOG_LEVEL": "INFO",
     "CODEBUDDY_MODELS": "claude-4.0,claude-3.7,gpt-5,gpt-5-mini,gpt-5-nano,o4-mini,gemini-2.5-flash,gemini-2.5-pro,auto-chat",
     "CODEBUDDY_ROTATION_COUNT": 1,
-    "CODEBUDDY_PRIORITY_ROUTING": True
+    "CODEBUDDY_PRIORITY_ROUTING": True,
+    "CODEBUDDY_SSL_VERIFY": True
 }
 
 # --- Core Functions ---
@@ -159,6 +160,17 @@ def get_rotation_count() -> int:
 def get_priority_routing_enabled() -> bool:
     """是否启用按套餐过期时间优先级路由 (默认开启)"""
     val = _get_config_value("CODEBUDDY_PRIORITY_ROUTING")
+    if isinstance(val, bool):
+        return val
+    return str(val).lower() in ('true', '1', 't', 'y', 'yes')
+
+def get_ssl_verify() -> bool:
+    """是否校验上游 TLS 证书 (默认开启)
+
+    这些连接携带 bearer token / accessToken，关闭校验等于允许中间人截取凭证。
+    仅在本地调试且明确知道后果时才设为 false。
+    """
+    val = _get_config_value("CODEBUDDY_SSL_VERIFY")
     if isinstance(val, bool):
         return val
     return str(val).lower() in ('true', '1', 't', 'y', 'yes')

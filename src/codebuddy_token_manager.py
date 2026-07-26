@@ -45,7 +45,9 @@ class CodeBuddyTokenManager:
             logger.warning(f"Credentials directory created at {self.creds_dir}. No credentials found.")
             return
         
-        token_files = glob.glob(os.path.join(self.creds_dir, '*.json'))
+        # 必须排序：凭证的数字索引（select/delete 按 index 操作）由这里的顺序决定，
+        # glob 不保证顺序，跨重载可能变动导致命中错误的凭证。
+        token_files = sorted(glob.glob(os.path.join(self.creds_dir, '*.json')))
         for file_path in token_files:
             try:
                 with open(file_path, 'r', encoding='utf-8') as f:

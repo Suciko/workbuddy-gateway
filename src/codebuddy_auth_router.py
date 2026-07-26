@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from fastapi import APIRouter, HTTPException, Depends, Body
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
-from config import get_server_password
+from config import get_server_password, get_ssl_verify
 import logging
 
 logger = logging.getLogger(__name__)
@@ -49,7 +49,8 @@ def authenticate(credentials = Depends(security)) -> str:
         raise HTTPException(status_code=500, detail="CODEBUDDY_PASSWORD is not configured on the server.")
     
     token = credentials.credentials
-    if token != password:
+    # 同 src/auth.py：必须传 bytes，否则非 ASCII 密码会让 compare_digest 抛 TypeError。
+    if not secrets.compare_digest(str(token).encode('utf-8'), str(password).encode('utf-8')):
         raise HTTPException(status_code=403, detail="Invalid password")
     return token
 
@@ -115,7 +116,7 @@ async def start_codebuddy_auth() -> Dict[str, Any]:
         headers = get_auth_start_headers()
         
         # 调用 /v2/plugin/auth/state 获取认证状态和URL
-        async with httpx.AsyncClient(verify=False) as client:
+        async with httpx.AsyncClient(verify=get_ssl_verify()) as client:
             # 为避免上游/中间层缓存，添加随机nonce参数，确保每次请求唯一
             nonce = secrets.token_hex(8)
             state_url = f"{CODEBUDDY_AUTH_STATE_ENDPOINT}?platform=CLI&nonce={nonce}"
@@ -138,7 +139,7 @@ async def start_codebuddy_auth() -> Dict[str, Any]:
                                 nonce2 = secrets.token_hex(8)
                                 state_url2 = f"{CODEBUDDY_AUTH_STATE_ENDPOINT}?platform=CLI&nonce={nonce2}"
                                 payload2 = {"nonce": nonce2}
-                                async with httpx.AsyncClient(verify=False) as client2:
+                                async with httpx.AsyncClient(verify=get_ssl_verify()) as client2:
                                     response2 = await client2.post(state_url2, json=payload2, headers=headers, timeout=30)
                                 if response2.status_code == 200:
                                     result2 = response2.json()
@@ -189,7 +190,7 @@ async def poll_codebuddy_auth_status(auth_state: str) -> Dict[str, Any]:
         headers = get_auth_poll_headers()
         url = f"{CODEBUDDY_AUTH_TOKEN_ENDPOINT}?state={auth_state}"
         
-        async with httpx.AsyncClient(verify=False) as client:
+        async with httpx.AsyncClient(verify=get_ssl_verify()) as client:
             response = await client.get(url, headers=headers, timeout=30)
             
             if response.status_code == 200:

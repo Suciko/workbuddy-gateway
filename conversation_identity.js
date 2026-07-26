@@ -1,5 +1,6 @@
-function explicitSessionId(request = {}) {
-  const metadata = request.metadata || {};
+function explicitSessionId(request) {
+  // 默认参数只挡 undefined，显式传 null 会让 request.metadata 抛 TypeError。
+  const metadata = (request && request.metadata) || {};
   if (typeof metadata.session_id === 'string' && metadata.session_id.trim()) return metadata.session_id.trim();
   if (typeof metadata.conversation_id === 'string' && metadata.conversation_id.trim()) return metadata.conversation_id.trim();
   if (typeof metadata.user_id === 'string') {
