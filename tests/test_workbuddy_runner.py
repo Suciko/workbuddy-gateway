@@ -15,7 +15,7 @@ class Provider:
         return object()
 
     def acquire_phone(self, _project):
-        return PhoneLease("lease", "project", "16750839795")
+        return PhoneLease("lease", "project", "13800138000")
 
     def wait_for_sms(self, _lease):
         return self.sms
@@ -85,7 +85,7 @@ def test_no_sms_is_recorded_with_fixed_channel_and_sixty_second_wait():
     assert all(
         e == {
             "channel": 2,
-            "phone": "16750839795",
+            "phone": "13800138000",
             "code": "no_sms",
             "waited_seconds": 60,
         }

@@ -41,13 +41,13 @@ def test_client_uses_channel_three_and_authorization_token():
         {"code": 200, "msg": "ok"},
         {"code": 0, "data": {"auth": "provider-token"}},
         {"code": 0, "data": {"itemlist": [{"item_id": "wb", "item_name": "腾讯科技 WorkBuddy"}]}},
-        {"code": 0, "data": {"comid": "lease", "phone": "16750839795"}},
+        {"code": 0, "data": {"comid": "lease", "phone": "13800138000"}},
     ])
     client = JiemaxiongClient("card-key", session=session, sleep=lambda _: None)
 
     lease = client.acquire_phone(client.find_workbuddy_project())
 
-    assert lease.phone == "16750839795"
+    assert lease.phone == "13800138000"
     assert "cardType=2" in session.calls[-1].url
     assert session.calls[-1].headers["Authorization"] == "provider-token"
 
@@ -61,12 +61,12 @@ def test_sms_timeout_returns_none_and_block_posts_lease():
         {"code": 0},
     ])
     client = JiemaxiongClient("card-key", session=session, sleep=lambda _: None, max_polls=2)
-    lease = client.lease_type(comid="lease", project_id="wb", phone="16750839795")
+    lease = client.lease_type(comid="lease", project_id="wb", phone="13800138000")
 
     assert client.wait_for_sms(lease) is None
     client.block(lease)
     assert session.calls[-1].url.endswith("api/block")
-    assert session.calls[-1].json == {"id": "wb", "phone": "16750839795"}
+    assert session.calls[-1].json == {"id": "wb", "phone": "13800138000"}
 
 
 def test_client_uses_only_the_supported_receiver_channel():
@@ -74,7 +74,7 @@ def test_client_uses_only_the_supported_receiver_channel():
         {"code": 200, "msg": "ok"},
         {"code": 0, "data": {"auth": "provider-token"}},
         {"code": 0, "data": {"itemlist": [{"item_id": "wb", "item_name": "腾讯科技"}]}},
-        {"code": 0, "data": {"comid": "lease", "phone": "16750839795"}},
+        {"code": 0, "data": {"comid": "lease", "phone": "13800138000"}},
     ])
     client = JiemaxiongClient("card-key", session=session, sleep=lambda _: None)
 

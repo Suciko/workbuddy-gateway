@@ -48,7 +48,11 @@ class Application:
         outer = ttk.Frame(self.root, padding=16)
         outer.grid()
         self.card_var = tk.StringVar()
-        self.server_url_var = tk.StringVar(value="http://59.110.165.151:8001")
+        # 默认填本机地址，由使用者自行改成自己的服务器；
+        # 不要把具体服务器地址硬编码进公开仓库。
+        self.server_url_var = tk.StringVar(
+            value=os.environ.get("WORKBUDDY_SERVER_URL", "http://127.0.0.1:8001")
+        )
         self.server_key_var = tk.StringVar()
         self.card_type_var = tk.StringVar(value="虚拟卡 (低价格, 高号量)")
         self.oauth_var = tk.StringVar()
